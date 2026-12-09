@@ -402,7 +402,7 @@ class MemoryStore:
                                'patient_id': a['patient_id'], 'reason': reason, 'tier': tier, 'refund_percent': pct,
                                'fee_amount': a['fee_amount'], 'refund_amount': amount, 'created_at': bl.naive(now)})
 
-    def cancel_by_patient(self, pid, appointment_id, now, policy):
+    def cancel_by_patient(self, pid, appointment_id, now, policy, cutoff=None):
         with self.db.lock:
             a = next((a for a in self.db.appointments if a['appointment_id'] == appointment_id and a['patient_id'] == pid), None)
             if not a:
@@ -412,6 +412,9 @@ class MemoryStore:
             tier = bl.refund_tier(policy, bl.utc(a['slot_start_utc']), now)
             if tier is None:
                 raise bl.ApiError(422, 'APPOINTMENT_STARTED', 'started')
+            problem = bl.cutoff_problem(bl.utc(a['slot_start_utc']), now, cutoff)
+            if problem:
+                raise problem
             amount = bl.refund_amount(a['fee_amount'], tier['refundPercent'])
             a.update(status='CANCELLED_BY_PATIENT', active_flag=None, updated_at=bl.naive(now))
             self._refund(a, 'PATIENT_CANCEL', tier['tier'], tier['refundPercent'], amount, now)
@@ -518,6 +521,22 @@ def make_slot(doctor, type_id, start, capacity=1, minutes=30, status='OPEN'):
                  'version': 0, 'status': status}
 
 
+class _EmptyTable:
+    """A DynamoDB table with nothing in it (waitlists / offers in the Milestone 5 tests)."""
+
+    def query(self, **kw):
+        return {'Items': []}
+
+    def get_item(self, **kw):
+        return {}
+
+    def delete_item(self, **kw):
+        pass
+
+
+EMPTY_TABLE = _EmptyTable()
+
+
 class Env:
     def __init__(self, monkeypatch, read_pause=0.0, events_fail=False, limits=None):
         self.slots = FakeTable(read_pause=read_pause)
@@ -538,6 +557,12 @@ class Env:
         mp.setattr(bl, 'emit', lambda *a, **k: None)
         mp.setattr(bl, 'ssm_json', lambda name: (self.policy, 7) if name.endswith('refund-policy') else (self.limits, 3))
         mp.setattr(bl, 'metric', self._metric)
+        # Milestone 6 tables, empty here (test_m6_workflows replaces them with real fakes)
+        mp.setattr(bl.workflows, 'waitlist_table', lambda: EMPTY_TABLE)
+        mp.setattr(bl.workflows, 'offers_table', lambda: EMPTY_TABLE)
+        mp.setattr(bl, 'doctor_day_slots', lambda doctor_id, day: [
+            dict(i) for i in self.slots.items.values()
+            if str(i.get('doctor_id')) == str(doctor_id) and i.get('local_date') == str(day)])
         # doctors, offers (fee, type), patients
         self.db.doctors[DOCTOR] = {'first_name': 'Asha', 'last_name': 'Rao'}
         self.db.doctors[DOCTOR2] = {'first_name': 'Vikram', 'last_name': 'Shah'}
@@ -997,7 +1022,7 @@ def booked(env, start=START, fee='400.00'):
 @pytest.mark.parametrize('before, tier, amount', [
     (timedelta(hours=24), 'FULL', '400.00'), (timedelta(hours=24) - TINY, 'PARTIAL', '200.00'),
     (timedelta(hours=6), 'PARTIAL', '200.00'), (timedelta(hours=6) - TINY, 'LATE', '0.00'),
-    (TINY, 'LATE', '0.00'),
+    (timedelta(hours=3), 'LATE', '0.00'),                    # exactly at the 3 h cancellation cutoff: still allowed
 ])
 def test_cancel_at_exact_cutoff_instants_records_the_right_ledger_row(env, before, tier, amount):
     slot, appt = booked(env)
@@ -1020,6 +1045,42 @@ def test_cancel_after_start_is_refused_and_nothing_changes(env):
     assert s == 422 and b['code'] == 'APPOINTMENT_STARTED'
     assert env.db.ledger == [] and env.live()[0]['appointment_id'] == appt
     assert env.slots.items[slot]['booked_count'] == 1
+
+
+@pytest.mark.parametrize('before', [timedelta(hours=3) - TINY, timedelta(hours=2), timedelta(minutes=30), TINY])
+def test_cancel_inside_the_3_hour_cutoff_is_refused_and_nothing_changes(env, before):
+    slot, appt = booked(env)
+    env.now = START - before
+    s, b, _ = env.call('POST', f'/patient/appointments/{appt}/cancel', body={'reason': 'Running late'})
+    assert s == 422 and b['code'] == 'CANCEL_CUTOFF' and b['cutoffHours'] == 3
+    assert b['cancelBy'] == bl.iso(START - timedelta(hours=3))
+    assert env.db.ledger == [] and env.live()[0]['appointment_id'] == appt          # still booked, no refund
+    assert env.slots.items[slot]['booked_count'] == 1
+    assert {t for t, *_ in env.events.sent} <= {'AppointmentBooked'}                 # no cancel / seat-freed events
+
+
+def test_quote_and_appointment_show_the_cutoff(env):
+    slot, appt = booked(env)
+    env.now = START - timedelta(hours=2)
+    s, quote, _ = env.call('GET', f'/patient/appointments/{appt}/refund-quote')
+    assert s == 200 and quote['cancellable'] is False and quote['cutoffHours'] == 3
+    assert 'at least 3 hour' in quote['reason']
+    env.now = START - timedelta(hours=5)
+    quote = env.call('GET', f'/patient/appointments/{appt}/refund-quote')[1]
+    assert quote['cancellable'] is True and quote['tier'] == 'LATE'
+    assert quote['cancelBy'] == bl.iso(START - timedelta(hours=3))
+    # the LATE tier is the last one, and it now ends at the cutoff instead of at the start
+    assert quote['schedule'][-1] == {'tier': 'LATE', 'refundPercent': 0, 'refundAmount': '0.00',
+                                     'cancelBy': bl.iso(START - timedelta(hours=3)), 'cancelBefore': None}
+
+
+def test_refund_schedule_drops_tiers_that_lie_inside_the_cutoff():
+    policy = bl.parse_policy(POLICY)
+    starts = datetime(2026, 11, 25, 4, 30, tzinfo=UTC)
+    sched = bl.refund_schedule(policy, starts, '400.00', timedelta(hours=8))          # cutoff longer than LATE + PARTIAL
+    assert [t['tier'] for t in sched] == ['FULL', 'PARTIAL']
+    assert sched[1]['cancelBy'] == bl.iso(starts - timedelta(hours=8))
+    assert bl.refund_schedule(policy, starts, '400.00') == bl.refund_schedule(policy, starts, '400.00', None)
 
 
 def test_cancel_frees_the_seat_publishes_events_and_is_repeat_safe(env):

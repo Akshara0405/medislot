@@ -188,13 +188,14 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub 'medislot-${Environment}-notification-events'
-      Description: The eight patient notification events -> notifications queue -> notifier Lambda -> SNS.
+      Description: The nine patient notification events -> notifications queue -> notifier Lambda -> SNS.
       EventBusName: !ImportValue {'Fn::Sub': 'MediSlot-${Environment}-BookingEventBusName'}
       State: ENABLED
       EventPattern:
         source: [medislot.booking]
         detail-type: [AppointmentBooked, AppointmentCancelled, AppointmentRescheduled, HoldOfferIssued,
-                      HoldOfferExpired, AppointmentReminder24h, AppointmentReminder2h, AppointmentNoShow]
+                      HoldOfferExpired, AppointmentReminder24h, AppointmentReminder2h, AppointmentNoShow,
+                      WaitlistRemoved]
       Targets:
         - Id: NotificationsQueue
           Arn: !GetAtt NotificationsQueue.Arn

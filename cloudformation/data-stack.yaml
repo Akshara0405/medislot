@@ -324,8 +324,8 @@ Resources:
     Properties:
       Name: !Sub '/medislot/${Environment}/booking/workflow-rules'
       Type: String
-      Description: Milestone 6 rules (JSON) - reschedule cutoff and limit, waitlist cap, hold minutes, reminders, no-show grace.
-      Value: '{"rescheduleCutoffHours":6,"maxReschedules":2,"waitlistCap":5,"holdMinutes":15,"reminderHours":[24,2],"noShowGraceMinutes":60}'
+      Description: Milestone 6 rules (JSON) - reschedule cutoff and limit, waitlist cap, hold minutes, reminders, no-show grace, patient cancellation cutoff.
+      Value: '{"rescheduleCutoffHours":6,"maxReschedules":2,"waitlistCap":5,"holdMinutes":15,"reminderHours":[24,2],"noShowGraceMinutes":60,"cancelCutoffHours":3}'
 
   BookingEventBus:
     Type: AWS::Events::EventBus

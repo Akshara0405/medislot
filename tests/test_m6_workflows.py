@@ -702,15 +702,16 @@ def sqs(*events):
     return {'Records': [{'messageId': uuid.uuid4().hex, 'body': json.dumps(e)} for e in events]}
 
 
-def test_all_eight_notification_events_render_and_send(monkeypatch):
+def test_all_nine_notification_events_render_and_send(monkeypatch):
     _, sns = notifier_env(monkeypatch)
     base = {'appointmentId': 42, 'patientId': 21, 'patientName': 'Meera Iyer', 'doctorName': 'Dr. Asha Rao',
             'startsAt': '2026-11-22T03:30:00Z', 'timezone': 'Asia/Kolkata', 'reference': 'MS-000042',
             'fromStartsAt': '2026-11-21T03:30:00Z', 'rescheduleCount': 1, 'offerId': 'abc.' + 'f' * 32,
-            'expiresAt': '2026-11-21T04:00:00Z', 'refund': {'refundAmount': '500.00', 'refundPercent': 100}}
-    assert set(notifier.TEMPLATES) == set(wf.NOTIFICATION_EVENTS) and len(wf.NOTIFICATION_EVENTS) == 8
+            'expiresAt': '2026-11-21T04:00:00Z', 'refund': {'refundAmount': '500.00', 'refundPercent': 100},
+            'slotId': '7#3#2026-11-22T03:30:00Z'}
+    assert set(notifier.TEMPLATES) == set(wf.NOTIFICATION_EVENTS) and len(wf.NOTIFICATION_EVENTS) == 9
     result = notifier.handler(sqs(*[{'detail-type': k, 'detail': base} for k in wf.NOTIFICATION_EVENTS]), None)
-    assert result == {'batchItemFailures': []} and len(sns.messages) == 8
+    assert result == {'batchItemFailures': []} and len(sns.messages) == 9
     booked_msg = next(m for m in sns.messages if m['MessageAttributes']['eventType']['StringValue'] == 'AppointmentBooked')
     assert 'Sun 22 Nov 2026, 9:00 AM' in booked_msg['Message'] and 'Dr. Asha Rao' in booked_msg['Message']
     assert booked_msg['MessageAttributes']['patientId']['StringValue'] == '21'
@@ -775,3 +776,116 @@ def test_state_machine_definition_is_valid_and_has_the_compensation_branch():
     release = states['ReleaseOriginalSeat']
     assert release['Catch'][0]['Next'] == 'CompensateRevertAppointment'
     assert states['CompensateRevertAppointment']['Next'] == 'CompensateReleaseTargetSeat'
+
+
+# =============================================================================================== cancel cutoff + waitlist
+
+def test_patient_cancel_3h_before_offers_the_seat_to_the_first_waitlisted_patient_immediately(env6):
+    """Patient 21 holds the only seat, 22, 23, 24 wait. 21 cancels (more than 3 h before): without waiting for the
+    SlotSeatFreed queue, patient 22 (first in line) gets the held seat and a HoldOfferIssued notification."""
+    slot, (first,) = full_slot_with_waitlist(env6, patients=(22, 23, 24))
+    env6.now = bl.parse_instant(first['startsAt']) - timedelta(hours=3)            # exactly at the cutoff: allowed
+    env6.events.sent.clear()
+    s, b, _ = env6.call('POST', f"/patient/appointments/{first['appointmentId']}/cancel", body={})
+    assert s == 200 and b['status'] == 'CANCELLED_BY_PATIENT' and b['waitlistNotified'] is True
+    pending = env6.offers_by_status('PENDING')
+    assert len(pending) == 1 and pending[0]['patient_id'] == '22'                   # first in line, already
+    issued = env6.sent('HoldOfferIssued')
+    assert len(issued) == 1 and issued[0]['patientId'] == 22                        # only patient 22 is notified
+    env6.drain_promotions()                                                        # the queue consumer: no-op now
+    assert len(env6.offers_by_status('PENDING')) == 1 and len(env6.sent('HoldOfferIssued')) == 1
+    s, b, _ = env6.call('GET', '/patient/waitlists', user=22)
+    assert b['items'][0]['offer'] is not None and b['pendingOffers'] == 1
+    s, b, _ = env6.call('GET', '/patient/waitlists', user=23)
+    assert b['items'][0]['offer'] is None and b['items'][0]['position'] == 2
+
+
+def test_patient_cannot_cancel_inside_3_hours_and_the_waitlist_is_not_touched(env6):
+    slot, (first,) = full_slot_with_waitlist(env6, patients=(22, 23))
+    env6.now = bl.parse_instant(first['startsAt']) - timedelta(hours=2, minutes=59)
+    env6.events.sent.clear()
+    s, b, _ = env6.call('POST', f"/patient/appointments/{first['appointmentId']}/cancel", body={})
+    assert s == 422 and b['code'] == 'CANCEL_CUTOFF'
+    assert env6.offers_by_status('PENDING') == [] and env6.sent('HoldOfferIssued') == []
+    assert env6.slot(slot)['booked_count'] == 1 and len(wf.entries(slot)) == 2
+    s, b, _ = env6.call('GET', f"/patient/appointments/{first['appointmentId']}", user=21)
+    assert b['cancellation']['cancellable'] is False and b['cancellation']['cutoffHours'] == 3
+
+
+def blackout(env, slot, reason='Doctor unavailable: conference'):
+    """What the dashboard does when a blackout date is added: the doctor Lambda re-syncs the day's slots to CLOSED,
+    then POST /doctor/me/day-cancellations runs."""
+    day = env.slot(slot)['local_date']
+    for item in env.slots.items.values():
+        if item.get('local_date') == day and str(item['doctor_id']) == str(m5.DOCTOR):
+            item['status'] = 'CLOSED'
+    return env.call('POST', '/doctor/me/day-cancellations', role='doctor', user=m5.DOCTOR,
+                    body={'date': day, 'reason': reason})
+
+
+def test_blackout_removes_every_waitlisted_patient_and_notifies_them_and_the_booked_patient(env6, monkeypatch):
+    slot, (first,) = full_slot_with_waitlist(env6, patients=(22, 23, 24))
+    env6.events.sent.clear()
+    s, b, _ = blackout(env6, slot)
+    assert s == 200 and b['appointmentsCancelled'] == 1 and b['waitlistRemoved'] == 3
+    assert 'removed from the queue and notified' in b['message']
+    # the queue is empty: no entry rows, no member rows, nothing on any patient's Waitlists page
+    assert wf.entries(slot) == []
+    for pid in (22, 23, 24):
+        assert env6.call('GET', '/patient/waitlists', user=pid)[1]['items'] == []
+    removed = env6.sent('WaitlistRemoved')
+    assert sorted(d['patientId'] for d in removed) == [22, 23, 24]
+    assert all(d['slotId'] == slot and d['cause'] == 'BLACKOUT_DAY' and 'conference' in d['reason'] for d in removed)
+    # the booked patient: cancelled by the doctor, 100% refund, notified
+    cancelled = env6.sent('AppointmentCancelled')
+    assert len(cancelled) == 1 and cancelled[0]['patientId'] == 21 and cancelled[0]['cancelledBy'] == 'DOCTOR'
+    assert cancelled[0]['refund']['refundPercent'] == 100
+    assert env6.offers_by_status('PENDING') == [] and env6.sent('HoldOfferIssued') == []
+    # every one of those events turns into exactly one message from the notifier
+    _, sns = notifier_env(monkeypatch)
+    events = [{'detail-type': t, 'detail': d} for t, d, *_ in env6.events.sent
+              if t in ('WaitlistRemoved', 'AppointmentCancelled')]
+    assert notifier.handler(sqs(*events), None) == {'batchItemFailures': []}
+    texts = {m['MessageAttributes']['patientId']['StringValue']: m for m in sns.messages}
+    assert set(texts) == {'21', '22', '23', '24'}
+    assert texts['22']['Subject'] == 'MediSlot: Removed from waitlist' and 'conference' in texts['22']['Message']
+    assert 'cancelled by the doctor' in texts['21']['Message'] and 'conference' in texts['21']['Message']
+    # repeat-safe: adding the same blackout again changes nothing and notifies nobody twice
+    env6.events.sent.clear()
+    s, b, _ = blackout(env6, slot)
+    assert s == 200 and b['appointmentsCancelled'] == 0 and b['waitlistRemoved'] == 0
+    assert env6.sent('WaitlistRemoved') == []
+
+
+def test_blackout_withdraws_a_live_offer_and_clears_a_slot_with_no_booking_left(env6):
+    """21 cancelled, so 22 holds a live offer on the seat (no booking in RDS any more) and 23 still waits.
+    The blackout must still find this slot, withdraw 22's offer, release the seat and remove both patients."""
+    slot, (first,) = full_slot_with_waitlist(env6, patients=(22, 23))
+    env6.call('POST', f"/patient/appointments/{first['appointmentId']}/cancel", body={})
+    assert [o['patient_id'] for o in env6.offers_by_status('PENDING')] == ['22']
+    env6.events.sent.clear()
+    s, b, _ = blackout(env6, slot)
+    assert s == 200 and b['appointmentsCancelled'] == 0 and b['waitlistRemoved'] == 2
+    assert env6.offers_by_status('PENDING') == [] and len(env6.offers_by_status('WITHDRAWN')) == 1
+    item = env6.slot(slot)
+    assert item['held_count'] == 0 and 'hold_offer_id' not in item and item['status'] == 'CLOSED'
+    assert sorted(d['patientId'] for d in env6.sent('WaitlistRemoved')) == [22, 23]
+    assert wf.entries(slot) == [] and env6.call('GET', '/patient/waitlists', user=22)[1]['items'] == []
+
+
+def test_blackout_leaves_other_days_waitlists_alone(env6):
+    slot, _ = full_slot_with_waitlist(env6, patients=(22,))
+    other = env6.add_slot(m5.DOCTOR, m5.STD, DAY2 + timedelta(days=1))
+    booked(env6, other, user=23)
+    assert env6.call('POST', '/patient/waitlists', user=24, body={'slotId': other})[0] == 201
+    s, b, _ = blackout(env6, slot)
+    assert s == 200 and b['waitlistRemoved'] == 1
+    assert len(wf.entries(other)) == 1 and env6.slot(other)['status'] != 'CLOSED'
+
+
+def test_doctor_cancelling_one_slot_also_empties_its_waitlist(env6):
+    slot, _ = full_slot_with_waitlist(env6, patients=(22, 23))
+    s, b, _ = env6.call('POST', '/doctor/me/slot-cancellations', role='doctor', user=m5.DOCTOR,
+                        body={'slotId': slot, 'reason': 'Emergency surgery'})
+    assert s == 200 and b['waitlistRemoved'] == 2 and wf.entries(slot) == []
+    assert sorted(d['patientId'] for d in env6.sent('WaitlistRemoved')) == [22, 23]

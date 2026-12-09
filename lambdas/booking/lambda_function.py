@@ -11,7 +11,9 @@ NotificationLog.
     GET    /patient/appointments?view=upcoming|past|cancelled|all&limit=&cursor=
     GET    /patient/appointments/{appointmentId}            one appointment (only the caller's own)
     GET    /patient/appointments/{appointmentId}/refund-quote   what a cancellation would refund right now
-    POST   /patient/appointments/{appointmentId}/cancel     cancel + refund (repeat-safe)
+    POST   /patient/appointments/{appointmentId}/cancel     cancel + refund (repeat-safe); only >= cancelCutoffHours
+                                                            (3 h) before the start; the freed seat is offered to the
+                                                            first waitlisted patient immediately
     GET    /patient/refunds                                 the caller's refund ledger
     POST   /patient/appointments/{appointmentId}/reschedule  {"slotId"}  (Milestone 6, Step Functions saga)
     GET    /patient/reschedules/{requestId}                 saga outcome
@@ -61,7 +63,8 @@ import boto3
 import pymysql
 from botocore.exceptions import ClientError
 
-from common import body, client, config, correlation, dbconn, emit, logged, release, response, slot_key_for
+from common import (body, client, config, correlation, dbconn, emit, logged, query_slots, release, response,
+                    slot_key_for)
 
 log = logging.getLogger()
 
@@ -344,26 +347,53 @@ def refund_amount(paid, percent):
     return (Decimal(refund_paise) / Decimal(100)).quantize(Decimal('0.01'))
 
 
-def refund_schedule(policy, starts_at, paid):
-    """Every tier with the LAST instant it can still be claimed (inclusive). Used by quotes and the dashboard."""
-    out = []
+def refund_schedule(policy, starts_at, paid, cutoff=None):
+    """Every tier with the LAST instant it can still be claimed (inclusive). Used by quotes and the dashboard.
+    With a cancellation cutoff, tiers that lie entirely inside the cutoff window are dropped and the last
+    reachable tier ends at (start - cutoff)."""
+    cutoff = cutoff or timedelta(0)
+    out, previous_lead = [], None                     # tiers are ordered by lead, longest first
     for tier in policy['tiers']:
-        until = starts_at - tier['lead']
+        last_lead = max(tier['lead'], cutoff)         # the shortest lead at which this tier can still be claimed
+        if previous_lead is not None and last_lead >= previous_lead:
+            previous_lead = tier['lead']
+            continue                                  # unreachable: cancelling is closed before this tier begins
+        previous_lead = tier['lead']
+        until = starts_at - last_lead
         out.append({'tier': tier['tier'], 'refundPercent': tier['refundPercent'],
                     'refundAmount': money(refund_amount(paid, tier['refundPercent'])),
-                    'cancelBy': iso(until) if tier['lead'] > timedelta(0) else None,
-                    'cancelBefore': iso(starts_at) if tier['lead'] == timedelta(0) else None})
+                    'cancelBy': iso(until) if last_lead > timedelta(0) else None,
+                    'cancelBefore': iso(starts_at) if last_lead == timedelta(0) else None})
     return out
 
 
-def cancellation_preview(policy, starts_at, paid, now):
+def cancel_cutoff():
+    """How long before the start a patient may still cancel (workflow rule cancelCutoffHours, default 3 h)."""
+    return timedelta(hours=int(workflows.rules().get('cancelCutoffHours', 0) or 0))
+
+
+def cutoff_problem(starts_at, now, cutoff):
+    """ApiError when a patient cancellation at `now` falls inside the cutoff window, else None."""
+    if cutoff and starts_at - now < cutoff:
+        hours = int(cutoff.total_seconds() // 3600)
+        return ApiError(422, 'CANCEL_CUTOFF', f'Appointments can only be cancelled at least {hours} hour(s) before '
+                                              f'they start.', cutoffHours=hours, cancelBy=iso(starts_at - cutoff))
+    return None
+
+
+def cancellation_preview(policy, starts_at, paid, now, cutoff=None):
     tier = refund_tier(policy, starts_at, now)
     if tier is None:
         return {'cancellable': False, 'reason': 'The appointment has already started.'}
+    problem = cutoff_problem(starts_at, now, cutoff)
+    if problem:
+        return {'cancellable': False, 'reason': problem.message, 'cancelBy': iso(starts_at - cutoff),
+                'cutoffHours': int(cutoff.total_seconds() // 3600)}
     return {'cancellable': True, 'tier': tier['tier'], 'refundPercent': tier['refundPercent'],
             'refundAmount': money(refund_amount(paid, tier['refundPercent'])),
             'leadSeconds': int((starts_at - now).total_seconds()), 'policyVersion': policy['version'],
-            'schedule': refund_schedule(policy, starts_at, paid)}
+            'cancelBy': iso(starts_at - cutoff) if cutoff else None,
+            'schedule': refund_schedule(policy, starts_at, paid, cutoff)}
 
 
 # =============================================================================================== seats (DynamoDB OCC)
@@ -805,8 +835,8 @@ class Store:
         self.conn.commit()
         return appointment_id
 
-    def cancel_by_patient(self, patient_id, appointment_id, now, policy):
-        """Returns (row_before, refund dict or None, already_cancelled)."""
+    def cancel_by_patient(self, patient_id, appointment_id, now, policy, cutoff=None):
+        """Returns (row_before, refund dict or None, already_cancelled). Refuses inside the cutoff window."""
         self.conn.rollback()
         with self.conn.cursor() as cur:
             cur.execute('SELECT appointment_id, patient_id, doctor_id, status, slot_id, slot_start_utc, fee_amount '
@@ -822,6 +852,9 @@ class Store:
             if tier is None:
                 raise ApiError(422, 'APPOINTMENT_STARTED', 'This appointment has already started and can no longer '
                                                            'be cancelled.')
+            problem = cutoff_problem(utc(row['slot_start_utc']), now, cutoff)
+            if problem:
+                raise problem                         # the handler rolls the transaction back
             amount = refund_amount(row['fee_amount'], tier['refundPercent'])
             cur.execute("UPDATE appointments SET status = 'CANCELLED_BY_PATIENT', active_flag = NULL "
                         "WHERE appointment_id = %s AND status = 'CONFIRMED'", (appointment_id,))
@@ -1091,6 +1124,19 @@ def free_seat(row, bookable, cause):
     return []
 
 
+def offer_freed_seat(slot_id, cid=None):
+    """A patient gave a seat back: hold it for the FIRST patient on the slot's waitlist now (HoldOfferIssued ->
+    notifier tells them), instead of waiting for the SlotSeatFreed queue. promote() allows one live offer per slot,
+    so the queue consumer that runs later finds the offer already live and does nothing. Never fails the cancel:
+    if this errors, the queue consumer and the offer sweeper still promote. True = an offer was issued."""
+    try:
+        return bool(workflows.promote(slot_id).get('promoted'))
+    except Exception as exc:
+        emit('warning', 'waitlist_promote_after_cancel_failed', cid, slotId=slot_id, errorType=type(exc).__name__)
+        return False
+
+
+
 # =============================================================================================== payloads
 
 def appointment_payload(row, policy=None, now=None):
@@ -1116,7 +1162,7 @@ def appointment_payload(row, policy=None, now=None):
                          'refundPercent': row['refund_percent'], 'amountPaid': money(row['refund_fee']),
                          'refundAmount': money(row['refund_amount']), 'recordedAt': iso(row.get('refunded_at'))}
     if row['status'] == CONFIRMED and policy is not None and now is not None and starts > now:
-        out['cancellation'] = cancellation_preview(policy, starts, row['fee_amount'], now)
+        out['cancellation'] = cancellation_preview(policy, starts, row['fee_amount'], now, cancel_cutoff())
     return out
 
 
@@ -1489,7 +1535,7 @@ def refund_quote(store, event, params, cid):
         raise ApiError(409, 'ALREADY_CANCELLED', 'This appointment is no longer active.',
                        refund=appointment_payload(row).get('refund'))
     policy, now = refund_policy(), clock()
-    preview = cancellation_preview(policy, utc(row['slot_start_utc']), row['fee_amount'], now)
+    preview = cancellation_preview(policy, utc(row['slot_start_utc']), row['fee_amount'], now, cancel_cutoff())
     return 200, dict(preview, appointmentId=int(row['appointment_id']), amountPaid=money(row['fee_amount']),
                      currency='INR', quotedAt=iso(now))
 
@@ -1502,16 +1548,19 @@ def cancel_appointment(store, event, params, cid):
         raise ApiError(400, 'INVALID_JSON', 'Request body must be a JSON object')
     reason = text_field(data, 'reason', 300)             # goes into the event only (no column for it)
     policy, now = refund_policy(), clock()                # fail closed BEFORE anything changes
-    row, refund, already = store.cancel_by_patient(patient_id, appointment_id, now, policy)
+    row, refund, already = store.cancel_by_patient(patient_id, appointment_id, now, policy, cancel_cutoff())
     if not already:
         events = [appointment_event('AppointmentCancelled', row, cancelledBy='PATIENT', reason=reason,
                                     refund=dict(refund, currency='INR'))]
-        events += free_seat(row, bookable=True, cause='PATIENT_CANCELLED')
+        freed = free_seat(row, bookable=True, cause='PATIENT_CANCELLED')
+        events += freed
         publish(events)
         emit('info', 'appointment_cancelled', cid, appointmentId=appointment_id, tier=refund['tier'],
              refundAmount=refund['refundAmount'], patientId=str(patient_id))
+    offered = bool(not already and freed and offer_freed_seat(row['slot_id'], cid))   # first in line, right now
     payload = appointment_payload(store.appointment(patient_id, appointment_id))
     payload['alreadyCancelled'] = already
+    payload['waitlistNotified'] = offered
     return 200, payload
 
 
@@ -1558,11 +1607,12 @@ def doctor_appointments(store, event, params, cid):
 
 
 def cancel_slot_core(store, table, doctor_id, slot_id, reason, now, cause='SLOT_CANCELLED_BY_DOCTOR'):
-    """Close one slot and cancel + fully refund every live booking on it. Returns (rows, events to publish)."""
-    close_slot(table, slot_id, now)                   # 1. CLOSED + cancelled_by_doctor: no new seat from here on
-    workflows.withdraw_offers(slot_id)                # (a waitlist offer on it is withdrawn, its seat released)
+    """Close one slot, empty its waitlist and cancel + fully refund every live booking on it.
+    Returns (rows, events to publish); waitlist removals are the WaitlistRemoved events among them."""
+    close_slot(table, slot_id, now)                   # 1. CLOSED + cancelled_by_doctor: no new seat / join from here
+    # 1b. nobody can get a seat any more: every waiting patient (and a live hold offer) leaves the queue + is told
+    events = workflows.clear_waitlist(slot_id, reason=reason, cause=cause, now=now)
     rows = store.cancel_slot(doctor_id, slot_id, now)  # 2. every live booking -> cancelled + 100% refund
-    events = []
     for row in rows:                                  # 3. seats back, then events
         events.append(appointment_event('AppointmentCancelled', row, cancelledBy='DOCTOR', reason=reason,
                                         refund={'tier': DOCTOR_CANCEL_TIER, 'refundPercent': 100,
@@ -1638,15 +1688,35 @@ def doctor_cancel_day(store, event, params, cid):
         slots.append(booked['slot_id'])
         rows += slot_rows
         events += slot_events
+    # Closed slots of that day with no booking in RDS can still have a queue (e.g. the only seat is held for a
+    # waitlist offer). Their waitlists are emptied too, so nobody keeps waiting for a day the doctor is away.
+    try:                                              # never lose the cancellations above (or their notices)
+        for item in doctor_day_slots(doctor_id, day):
+            slot_id = item.get('slot_id')
+            if (not slot_id or slot_id in slots or parse_instant(item['start_at']) <= now
+                    or not (item.get('status') == CLOSED or item.get('manual_block'))):
+                continue
+            events += workflows.clear_waitlist(slot_id, reason=reason, cause='BLACKOUT_DAY', now=now)
+    except Exception as exc:                          # a repeat call (adding the date again) finishes the job
+        emit('warning', 'blackout_waitlist_sweep_failed', cid, date=day.isoformat(), errorType=type(exc).__name__)
+    removed = sum(1 for kind, _ in events if kind == 'WaitlistRemoved')
     published = publish(events)
     total = sum((Decimal(r['refundAmount']) for r in rows), Decimal('0.00'))
     emit('info', 'day_cancelled_by_doctor', cid, doctorId=str(doctor_id), date=day.isoformat(), slots=len(slots),
-         cancelled=len(rows), totalRefunded=money(total))
+         cancelled=len(rows), totalRefunded=money(total), waitlistRemoved=removed)
+    message = (f'{len(rows)} booked appointment(s) on {day.isoformat()} cancelled and refunded in full.'
+               if rows else f'No booked appointments on {day.isoformat()} needed cancelling.')
+    if removed:
+        message += f' {removed} waitlisted patient(s) were removed from the queue and notified.'
     return 200, {'date': day.isoformat(), 'slotsCancelled': len(slots), 'slotIds': slots,
                  'appointmentsCancelled': len(rows), 'totalRefunded': money(total), 'refundPercent': 100,
-                 'skippedStarted': skipped, 'eventsPublished': published,
-                 'message': (f'{len(rows)} booked appointment(s) on {day.isoformat()} cancelled and refunded in full.'
-                             if rows else f'No booked appointments on {day.isoformat()} needed cancelling.')}
+                 'waitlistRemoved': removed, 'skippedStarted': skipped, 'eventsPublished': published,
+                 'message': message}
+
+
+def doctor_day_slots(doctor_id, day):
+    """Every slot item of one doctor on one local date (Slots table, LSI_DoctorDate)."""
+    return query_slots(slots_table(), doctor_id, day)
 
 
 def doctor_cancel_slot(store, event, params, cid):
@@ -1664,6 +1734,7 @@ def doctor_cancel_slot(store, event, params, cid):
     if parse_instant(slot['start_at']) <= now:
         raise ApiError(422, 'SLOT_IN_PAST', 'This slot has already started and cannot be cancelled.')
     rows, events = cancel_slot_core(store, table, doctor_id, slot_id, reason, now)
+    removed = sum(1 for kind, _ in events if kind == 'WaitlistRemoved')
     published = publish(events)
     total = sum((Decimal(r['refundAmount']) for r in rows), Decimal('0.00'))
     refunds = [{'appointmentId': int(r['appointment_id']), 'patientId': int(r['patient_id']), 'refundPercent': 100,
@@ -1671,9 +1742,12 @@ def doctor_cancel_slot(store, event, params, cid):
     emit('info', 'slot_cancelled_by_doctor', cid, slotId=slot_id, doctorId=str(doctor_id), cancelled=len(rows),
          totalRefunded=money(total))
     return 200, {'slotId': slot_id, 'status': CLOSED, 'appointmentsCancelled': len(rows), 'refunds': refunds,
-                 'totalRefunded': money(total), 'refundPercent': 100, 'eventsPublished': published,
+                 'totalRefunded': money(total), 'refundPercent': 100, 'waitlistRemoved': removed,
+                 'eventsPublished': published,
                  'message': (f'Slot cancelled. {len(rows)} patient(s) refunded in full.' if rows
-                             else 'Slot cancelled. Nobody had booked it.')}
+                             else 'Slot cancelled. Nobody had booked it.')
+                            + (f' {removed} waitlisted patient(s) removed from the queue and notified.'
+                               if removed else '')}
 
 
 # =============================================================================================== direct actions

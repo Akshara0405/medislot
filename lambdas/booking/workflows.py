@@ -21,6 +21,12 @@ so every helper below is reached as B.<name> (and tests that monkeypatch the boo
     {"action": "promote", "slotId": ...}               manual: offer a free seat to the first waitlisted patient
     SQS records (waitlist-promotions queue)            SlotSeatFreed events -> promote()
 
+  Called by the booking Lambda
+    promote(slotId)                                    right after a patient cancels (>= cancelCutoffHours before
+                                                       the start): the first waitlisted patient gets a hold offer
+    clear_waitlist(slotId)                             the doctor closed the slot (blackout day / slot cancel):
+                                                       every waitlisted patient is removed + WaitlistRemoved sent
+
 Read docs/DESIGN_NOTES.md (sections "Reschedule saga" and "Waitlist exclusivity") for the reasoning.
 """
 import base64
@@ -51,16 +57,18 @@ DEFAULT_RULES = {
     'holdMinutes': 15,               # how long a hold offer keeps the seat for the patient
     'reminderHours': [24, 2],        # reminders before the appointment start
     'noShowGraceMinutes': 60,        # CONFIRMED this long after the slot ENDED -> NO_SHOW
+    'cancelCutoffHours': 3,          # a patient may cancel only up to 3 hours before the appointment start
 }
 RULE_BOUNDS = {'rescheduleCutoffHours': (0, 72), 'maxReschedules': (0, 10), 'waitlistCap': (1, 50),
-               'holdMinutes': (1, 24 * 60), 'noShowGraceMinutes': (0, 7 * 24 * 60)}
+               'holdMinutes': (1, 24 * 60), 'noShowGraceMinutes': (0, 7 * 24 * 60), 'cancelCutoffHours': (0, 72)}
 RESCHEDULE_WAIT_SECONDS = 20         # the API waits this long for the saga before answering 202
 RESCHEDULE_LOCK_SECONDS = 15 * 60    # one saga per appointment at a time (lock self-expires if a run is lost)
 REQUEST_TTL_SECONDS = 14 * 24 * 3600
 NOTIFY_MARK_TTL_SECONDS = 30 * 24 * 3600
 TERMINAL = ('SUCCEEDED', 'COMPENSATED', 'REJECTED', 'NEEDS_ATTENTION')
 NOTIFICATION_EVENTS = ('AppointmentBooked', 'AppointmentCancelled', 'AppointmentRescheduled', 'HoldOfferIssued',
-                       'HoldOfferExpired', 'AppointmentReminder24h', 'AppointmentReminder2h', 'AppointmentNoShow')
+                       'HoldOfferExpired', 'AppointmentReminder24h', 'AppointmentReminder2h', 'AppointmentNoShow',
+                       'WaitlistRemoved')
 
 
 def rules():
@@ -809,6 +817,31 @@ def withdraw_offers(slot_id):
     if offer:
         remove_entry(slot_id, offer['patient_id'], offer.get('entry_key'))
     return closed
+
+
+def clear_waitlist(slot_id, reason=None, cause='SLOT_CANCELLED_BY_DOCTOR', now=None):
+    """The doctor closed the slot (blackout day or slot cancellation): nobody can ever get a seat in it, so EVERY
+    patient still in its queue (waiting, or holding a live offer) is taken off it and told why.
+    Returns the WaitlistRemoved events to publish, one per patient. Idempotent: a second run finds an empty queue."""
+    now = now or B.clock()
+    slot = B.read_slot(B.slots_table(), slot_id) or {}
+    queue = entries(slot_id)                          # read the line FIRST: withdrawing an offer drops that entry
+    withdraw_offers(slot_id)                          # a live hold offer: withdrawn, its held seat released
+    events = []
+    for entry in queue:
+        patient_id = entry['patient_id']
+        if entry.get('offer_id'):                     # an offer left half-issued on this entry: close it too
+            close_offer(slot_id, entry['offer_id'], 'WITHDRAWN', now=now)
+        remove_entry(slot_id, patient_id, entry['waitlist_entry'])
+        events.append(('WaitlistRemoved', {
+            'slotId': slot_id, 'waitlistId': token(slot_id), 'patientId': int(patient_id),
+            'doctorId': int(entry.get('doctor_id') or slot.get('doctor_id') or 0),
+            'startsAt': entry.get('starts_at') or slot.get('start_at'), 'timezone': slot.get('timezone'),
+            'reason': reason, 'cause': cause, 'occurredAt': B.iso(now)}))
+    if events:
+        B.metric('WaitlistRemovedByDoctor', len(events))
+        B.emit('info', 'waitlist_cleared', None, slotId=slot_id, removed=len(events), cause=cause)
+    return events
 
 
 def load_offer(slot_id, offer_id):

@@ -10,9 +10,10 @@ Exactly-once dispatch
   ran twice). The claim is released if SNS fails, so the retry can send it. A claim left SENDING by a Lambda that
   died is taken over after CLAIM_TIMEOUT_SECONDS.
 
-The eight notification events (docs/DESIGN_NOTES.md, "Notifications"):
+The nine notification events (docs/DESIGN_NOTES.md, "Notifications"):
   AppointmentBooked, AppointmentCancelled, AppointmentRescheduled, HoldOfferIssued, HoldOfferExpired,
-  AppointmentReminder24h, AppointmentReminder2h, AppointmentNoShow
+  AppointmentReminder24h, AppointmentReminder2h, AppointmentNoShow,
+  WaitlistRemoved (the doctor closed a slot the patient was waiting for: blackout day or slot cancellation)
 """
 import json
 import logging
@@ -43,7 +44,7 @@ TEMPLATES = {
     'AppointmentBooked': ('Appointment confirmed',
                           'Your appointment {reference} with {doctor} is confirmed for {when}.'),
     'AppointmentCancelled': ('Appointment cancelled',
-                             'Your appointment {reference} on {when} was cancelled{by}.{refund}'),
+                             'Your appointment {reference} on {when} was cancelled{by}.{reason}{refund}'),
     'AppointmentRescheduled': ('Appointment rescheduled',
                                'Your appointment {reference} with {doctor} has moved from {from_when} to {when}.'),
     'HoldOfferIssued': ('A seat is waiting for you',
@@ -58,6 +59,9 @@ TEMPLATES = {
     'AppointmentNoShow': ('Missed appointment',
                           'Your appointment {reference} on {when} was marked as missed (no-show). Contact the clinic '
                           'if this is a mistake.'),
+    'WaitlistRemoved': ('Removed from waitlist',
+                        'The doctor is no longer available for the {when} slot you were waiting for, so you have been '
+                        'removed from its waitlist.{reason} Please choose another slot in MediSlot.'),
 }
 
 
@@ -92,6 +96,8 @@ def dispatch_key(kind, detail):
     """The business identity of one notification: two deliveries of the same thing get the same key."""
     if kind in ('HoldOfferIssued', 'HoldOfferExpired'):
         return f"{kind}#{detail['offerId']}"
+    if kind == 'WaitlistRemoved':
+        return f"{kind}#{detail['slotId']}#{detail['patientId']}"
     if kind == 'AppointmentRescheduled':
         return f"{kind}#{detail['appointmentId']}#{detail.get('rescheduleCount', 0)}"
     if kind.startswith('AppointmentReminder'):
@@ -119,6 +125,8 @@ def render(kind, detail):
         from_when=local_time(detail.get('fromStartsAt'), tz_name),
         expires=local_time(detail.get('expiresAt'), tz_name),
         by=' by the doctor' if detail.get('cancelledBy') == 'DOCTOR' else '',
+        reason=(f" Reason: {str(detail['reason']).rstrip('.')}." if detail.get('reason') and
+                (detail.get('cancelledBy') == 'DOCTOR' or kind == 'WaitlistRemoved') else ''),
         refund=(f" Refund: INR {refund.get('refundAmount')} ({refund.get('refundPercent')}%)." if refund else ''))
     greeting = f"Hello {detail['patientName']},\n\n" if detail.get('patientName') else ''
     return f'MediSlot: {subject}', greeting + text + '\n\n- MediSlot'
