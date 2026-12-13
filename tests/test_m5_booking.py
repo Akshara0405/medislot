@@ -367,8 +367,7 @@ class MemoryStore:
             return bl.ApiError(409, 'ALREADY_BOOKED', 'You already have a seat in this slot.')
         if any(a['doctor_id'] == b['doctor_id'] and day_start <= a['slot_start_utc'] < day_end for a in mine):
             return bl.ApiError(422, 'ONE_PER_DOCTOR_PER_DAY', 'one per doctor per day')
-        if any(a['slot_start_utc'] < bl.naive(b['ends_at']) and a['slot_end_utc'] > bl.naive(b['starts_at']) for a in mine):
-            return bl.ApiError(422, 'OVERLAPPING_APPOINTMENT', 'overlap')
+        # (no overlap rule: same-time bookings with different doctors are allowed)
         if sum(a['slot_start_utc'] > n for a in mine) >= lim['maxUpcomingPerPatient']:
             return bl.ApiError(422, 'PATIENT_LIMIT_REACHED', 'limit')
         return None
@@ -880,16 +879,16 @@ def test_same_person_cannot_take_two_seats_in_one_slot(env):
     assert env.slots.items[slot]['booked_count'] == 1                         # precheck stopped it before the seat
 
 
-def test_patient_limits_overlap_one_per_doctor_per_day_and_upcoming_cap(env):
-    env.limits = {'maxUpcomingPerPatient': 2}
+def test_patient_limits_same_time_other_doctor_ok_one_per_doctor_per_day_and_upcoming_cap(env):
+    env.limits = {'maxUpcomingPerPatient': 3}
     assert env.book(env.add_slot(DOCTOR, STD, TOMORROW_9))[0] == 201
     clash = env.add_slot(DOCTOR2, STD2, TOMORROW_9 + timedelta(minutes=15))          # same time, other doctor
-    assert env.book(clash)[1]['code'] == 'OVERLAPPING_APPOINTMENT'
+    assert env.book(clash)[0] == 201                                                  # allowed (e.g. booking for a parent)
     same_day = env.add_slot(DOCTOR, STD, TOMORROW_9 + timedelta(hours=5))             # same doctor, same local day
     assert env.book(same_day)[1]['code'] == 'ONE_PER_DOCTOR_PER_DAY'
     assert env.book(env.add_slot(DOCTOR, STD, TOMORROW_9 + timedelta(days=1)))[0] == 201
     s, b, _ = env.book(env.add_slot(DOCTOR2, STD2, TOMORROW_9 + timedelta(days=2)))
-    assert b['code'] == 'PATIENT_LIMIT_REACHED' and len(env.live()) == 2
+    assert b['code'] == 'PATIENT_LIMIT_REACHED' and len(env.live()) == 3
     assert all(item.get('booked_count', 0) <= 1 for item in env.slots.items.values())   # rejected before the seat
 
 

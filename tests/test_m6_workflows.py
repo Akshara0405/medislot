@@ -231,8 +231,7 @@ class MemoryStore6(m5.MemoryStore):
             return bl.ApiError(409, 'ALREADY_BOOKED', 'You already have a seat in this slot.')
         if any(a['doctor_id'] == b['doctor_id'] and day_start <= a['slot_start_utc'] < day_end for a in mine):
             return bl.ApiError(422, 'ONE_PER_DOCTOR_PER_DAY', 'one per doctor per day')
-        if any(a['slot_start_utc'] < bl.naive(b['ends_at']) and a['slot_end_utc'] > bl.naive(b['starts_at']) for a in mine):
-            return bl.ApiError(422, 'OVERLAPPING_APPOINTMENT', 'overlap')
+        # (no overlap rule: same-time bookings with different doctors are allowed)
         if sum(a['slot_start_utc'] > n for a in mine) >= lim['maxUpcomingPerPatient']:
             return bl.ApiError(422, 'PATIENT_LIMIT_REACHED', 'limit')
         return None

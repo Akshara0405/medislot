@@ -778,17 +778,19 @@ class Store:
 
     def limit_problem(self, cur, booking, lim, now, exclude=None):
         """The first patient-limit rule this booking would break, as an ApiError, or None.
-        `exclude` = an appointment id to ignore (the one being rescheduled)."""
+        `exclude` = an appointment id to ignore (the one being rescheduled).
+        CHANGE: there is NO "overlapping appointment" rule any more. One account may hold appointments with
+        DIFFERENT doctors at the SAME time (e.g. booking for parents / family members). Still enforced:
+        one seat per slot, one appointment per doctor per local day, and the upcoming-appointments cap."""
         day_start, day_end = local_day_bounds(booking['local_date'], booking['timezone'])
         cur.execute("SELECT "
                     "COALESCE(SUM(a.slot_id = %s), 0) AS same_slot, "
                     "COALESCE(SUM(a.doctor_id = %s AND a.slot_start_utc >= %s AND a.slot_start_utc < %s), 0) AS same_doctor_day, "
-                    "COALESCE(SUM(a.slot_start_utc > %s), 0) AS upcoming, "
-                    "COALESCE(SUM(a.slot_start_utc < %s AND a.slot_end_utc > %s), 0) AS overlapping "
+                    "COALESCE(SUM(a.slot_start_utc > %s), 0) AS upcoming "
                     "FROM appointments a WHERE a.patient_id = %s AND a.active_flag = 1 AND a.appointment_id <> %s "
                     "AND (a.slot_end_utc > %s OR (a.slot_start_utc >= %s AND a.slot_start_utc < %s))",
                     (booking['slot_id'], booking['doctor_id'], naive(day_start), naive(day_end), naive(now),
-                     naive(booking['ends_at']), naive(booking['starts_at']), booking['patient_id'], int(exclude or 0),
+                     booking['patient_id'], int(exclude or 0),
                      naive(now), naive(day_start), naive(day_end)))
         row = cur.fetchone() or {}
         if int(row.get('same_slot') or 0):
@@ -796,8 +798,6 @@ class Store:
         if int(row.get('same_doctor_day') or 0):
             return ApiError(422, 'ONE_PER_DOCTOR_PER_DAY',
                             f'You already have an appointment with this doctor on {booking["local_date"]}.')
-        if int(row.get('overlapping') or 0):
-            return ApiError(422, 'OVERLAPPING_APPOINTMENT', 'You already have another appointment at this time.')
         if int(row.get('upcoming') or 0) >= lim['maxUpcomingPerPatient']:
             return ApiError(422, 'PATIENT_LIMIT_REACHED',
                             f'You already have {lim["maxUpcomingPerPatient"]} upcoming appointments (the maximum).')
