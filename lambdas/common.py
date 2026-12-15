@@ -1,162 +1,264 @@
-import json, os, uuid, logging, boto3, pymysql, hashlib, time
+"""Shared helpers copied into every Lambda zip: config, MySQL connection, logging, small HTTP helpers.
+
+There is NO SQL schema code here any more. Tables are created once per deployment by
+lambdas/authentication/migrate.py from schema/schema.sql, so a request only runs its own queries.
+"""
+import base64
+import functools
+import hashlib
+import json
+import logging
+import os
+import time
+import traceback
+import uuid
 from functools import lru_cache
-from botocore.exceptions import ClientError
+
+import boto3
+import pymysql
+from boto3.dynamodb.conditions import Key
+
 log = logging.getLogger()
 log.setLevel(logging.INFO)
-ssm = boto3.client("ssm")
-ddb = boto3.resource("dynamodb")
-def emit(level, message, correlation_id=None, **fields):
-    payload = {"level": level, "message": message, "correlationId": correlation_id or str(uuid.uuid4()), **fields}
-    getattr(log, level if level in ("info","warning","error") else "info")(json.dumps(payload))
-def response(status, body):
-    return {"statusCode": status, "headers": {"content-type":"application/json", "cache-control":"no-store"}, "body": json.dumps(body)}
+
+
+def _init_tracing():
+    """AWS X-Ray (Milestone 7): record boto3 (DynamoDB, EventBridge, SSM, SNS) and PyMySQL calls as subsegments of
+    the Lambda trace. Only inside Lambda with Active tracing; a no-op in tests or when the SDK is not packaged."""
+    if not os.environ.get('AWS_LAMBDA_FUNCTION_NAME') or not os.environ.get('AWS_XRAY_DAEMON_ADDRESS'):
+        return
+    try:
+        from aws_xray_sdk.core import patch
+        patch(['boto3', 'botocore', 'pymysql'])
+    except Exception:                       # tracing must never break a request
+        log.warning('xray_patch_skipped')
+
+
+_init_tracing()
+
+
+# --------------------------------------------------------------------------- AWS clients (created once per container)
+
+@lru_cache(maxsize=None)
+def client(name):
+    return boto3.client(name)
+
+
+@lru_cache(maxsize=None)
+def resource(name):
+    return boto3.resource(name)
+
+
+def table(name):
+    return resource('dynamodb').Table(name)
+
+
+def auth_table():
+    return table(f"MediSlot-{os.environ.get('ENVIRONMENT', 'dev')}-AuthTokens")
+
+
 @lru_cache(maxsize=64)
 def get_param(name, decrypt=False):
-    return ssm.get_parameter(Name=name, WithDecryption=decrypt)["Parameter"]["Value"]
+    return client('ssm').get_parameter(Name=name, WithDecryption=decrypt)['Parameter']['Value']
+
+
+@lru_cache(maxsize=1)
 def config():
-    env=os.environ.get("ENVIRONMENT","dev")
-    return {"env":env,"prefix":f"/medislot/{env}","jwt":get_param(f"/medislot/{env}/auth/jwt-secret",True),
-            "dbhost":get_param(f"/medislot/{env}/db/host"),"dbport":int(get_param(f"/medislot/{env}/db/port")),
-            "dbname":get_param(f"/medislot/{env}/db/name"),"dbuser":get_param(f"/medislot/{env}/db/username"),
-            "dbpass":get_param(f"/medislot/{env}/db/password",True)}
-_M3_COLUMNS = [
-    ("doctors", "timezone", "VARCHAR(64) NOT NULL DEFAULT 'Asia/Kolkata'"),
-    ("doctors", "languages", "VARCHAR(200) NULL"),
-    ("doctors", "photo_key", "VARCHAR(300) NULL"),
-]
-_M3_TABLES = [
-    """CREATE TABLE IF NOT EXISTS consultation_types (
-      consultation_type_id CHAR(36) PRIMARY KEY,
-      doctor_id BIGINT UNSIGNED NOT NULL,
-      name ENUM('QUICK','STANDARD','DETAILED','HEALTH_CAMP') NOT NULL,
-      duration_min SMALLINT NOT NULL,
-      fee_amount DECIMAL(10,2) NOT NULL,
-      capacity TINYINT NOT NULL,
-      is_active BOOLEAN NOT NULL DEFAULT TRUE,
-      UNIQUE KEY uq_doctor_type (doctor_id, name),
-      FOREIGN KEY (doctor_id) REFERENCES doctors(user_id)
-    ) ENGINE=InnoDB""",
-    """CREATE TABLE IF NOT EXISTS availability_patterns (
-      pattern_id CHAR(36) PRIMARY KEY,
-      doctor_id BIGINT UNSIGNED NOT NULL,
-      consultation_type_id CHAR(36) NOT NULL,
-      day_of_week TINYINT NOT NULL,
-      start_time TIME NOT NULL,
-      end_time TIME NOT NULL,
-      KEY ix_doctor_weekday (doctor_id, day_of_week),
-      FOREIGN KEY (doctor_id) REFERENCES doctors(user_id),
-      FOREIGN KEY (consultation_type_id) REFERENCES consultation_types(consultation_type_id)
-    ) ENGINE=InnoDB""",
-    """CREATE TABLE IF NOT EXISTS blackout_dates (
-      blackout_id CHAR(36) PRIMARY KEY,
-      doctor_id BIGINT UNSIGNED NOT NULL,
-      blackout_date DATE NOT NULL,
-      reason VARCHAR(200),
-      UNIQUE KEY uq_doctor_blackout (doctor_id, blackout_date),
-      FOREIGN KEY (doctor_id) REFERENCES doctors(user_id)
-    ) ENGINE=InnoDB""",
-]
-SEED_HOSPITALS = [
-    ("MediSlot General Hospital", "Hyderabad", "Main Road, Hyderabad"),
-    ("Apollo Hospitals", "Hyderabad", "Jubilee Hills, Hyderabad"),
-    ("Yashoda Hospitals", "Hyderabad", "Secunderabad, Hyderabad"),
-    ("KIMS Hospitals", "Hyderabad", "Secunderabad, Hyderabad"),
-    ("CARE Hospitals", "Hyderabad", "Banjara Hills, Hyderabad"),
-    ("Continental Hospitals", "Hyderabad", "Gachibowli, Hyderabad"),
-    ("AIG Hospitals", "Hyderabad", "Gachibowli, Hyderabad"),
-    ("Nizam's Institute of Medical Sciences", "Hyderabad", "Punjagutta, Hyderabad"),
-    ("Osmania General Hospital", "Hyderabad", "Afzalgunj, Hyderabad"),
-]
-_m3_ready = False
-def ensure_milestone3_schema(cur):
-    """Idempotent Milestone 3 schema (mirrors schema/milestone3.sql). Runs once per warm Lambda."""
-    global _m3_ready
-    if _m3_ready:
-        return
-    for tbl, col, ddl in _M3_COLUMNS:
-        cur.execute("""SELECT 1 FROM information_schema.COLUMNS
-                       WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s""", (tbl, col))
-        if not cur.fetchone():
-            try:
-                cur.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
-            except pymysql.err.OperationalError as exc:
-                if exc.args[0] != 1060:  # 1060 = duplicate column: another Lambda added it first
-                    raise
-    for statement in _M3_TABLES:
-        cur.execute(statement)
-    # Doctor sign-up shows these in a dropdown. INSERT IGNORE keeps this safe to re-run;
-    # edit or extend the list freely (hospitals are unique on name + city).
-    cur.executemany("INSERT IGNORE INTO hospitals (name, city, address) VALUES (%s,%s,%s)", SEED_HOSPITALS)
-    _m3_ready = True
+    env = os.environ.get('ENVIRONMENT', 'dev')
+    p = f'/medislot/{env}'
+    return {'env': env, 'prefix': p, 'jwt': get_param(f'{p}/auth/jwt-secret', True),
+            'dbhost': get_param(f'{p}/db/host'), 'dbport': int(get_param(f'{p}/db/port')),
+            'dbname': get_param(f'{p}/db/name'), 'dbuser': get_param(f'{p}/db/username'),
+            'dbpass': get_param(f'{p}/db/password', True)}
+
+
+# --------------------------------------------------------------------------- DynamoDB Slots table (shared)
+#
+# Partition key: doctor_id (S)   Sort key: slot_id (S, "<doctor>#<type>#<start UTC>")
+# LSI_DoctorDate: doctor_id + local_date, so one Query returns a doctor's slots for any date range.
+# The doctor Lambda, the materializer and the shared GET /doctors/{doctorId}/slots endpoint all read it
+# through query_slots(), so there is exactly one way to fetch slots.
+
+SLOTS_DATE_INDEX = 'LSI_DoctorDate'
+
+
+def slot_key(doctor_id, slot_id):
+    """Primary key of one item in the Slots table."""
+    return {'doctor_id': str(doctor_id), 'slot_id': str(slot_id)}
+
+
+def slot_key_for(slot_id):
+    """Primary key from a slot id alone: every slot id starts with its doctor ("<doctor>#<type>#<start>")."""
+    doctor_id = str(slot_id).split('#', 1)[0]
+    if not doctor_id.isdigit():
+        raise ValueError(f'slot id does not start with a doctor id: {slot_id!r}')
+    return slot_key(doctor_id, slot_id)
+
+
+def query_slots(table, doctor_id, first_day, last_day=None):
+    """Every slot of one doctor whose local date is in [first_day, last_day] (one day when last_day is None).
+
+    One Query on the doctor's partition (LSI on local_date), following pagination.
+    Sorted by local date, then start time.
+    """
+    first = first_day if isinstance(first_day, str) else first_day.isoformat()
+    last = first if last_day is None else (last_day if isinstance(last_day, str) else last_day.isoformat())
+    date_cond = Key('local_date').eq(first) if first == last else Key('local_date').between(first, last)
+    kwargs = {'IndexName': SLOTS_DATE_INDEX,
+              'KeyConditionExpression': Key('doctor_id').eq(str(doctor_id)) & date_cond}
+    items = []
+    while True:
+        page = table.query(**kwargs)
+        items.extend(page.get('Items', []))
+        if not page.get('LastEvaluatedKey'):
+            break
+        kwargs['ExclusiveStartKey'] = page['LastEvaluatedKey']
+    return sorted(items, key=lambda i: (str(i.get('local_date', '')), str(i.get('start_at', ''))))
+
+
+# --------------------------------------------------------------------------- optional bearer token (public routes)
+
+def bearer_token(event):
+    headers = {str(k).lower(): v for k, v in ((event or {}).get('headers') or {}).items()}
+    raw = str(headers.get('authorization') or '').strip()
+    return raw[7:].strip() if raw.lower().startswith('bearer ') else (raw or None)
+
+
+def verify_access_token(token, secret):
+    """Same checks as the API authorizer (signature, expiry, role, logout denylist). Returns the claims.
+
+    Used by public routes that answer differently for a signed-in caller. Raises ValueError when the token is bad.
+    """
+    import jwt                       # only the Lambdas that verify tokens ship PyJWT
+    try:
+        claims = jwt.decode(token, secret, algorithms=['HS256'],
+                            options={'require': ['exp', 'iat', 'sub', 'jti', 'role']})
+    except jwt.PyJWTError as exc:
+        raise ValueError(f'invalid token: {type(exc).__name__}')
+    if claims['role'] not in ('patient', 'doctor'):
+        raise ValueError('unknown role')
+    now = int(time.time())
+    item = auth_table().get_item(Key={'token_key': 'JTI#' + str(claims['jti']), 'token_type': 'DENYLIST'}).get('Item')
+    if item and int(item.get('expires_at', 0)) > now:
+        raise ValueError('token revoked (logged out)')
+    return claims
+
+
+# --------------------------------------------------------------------------- MySQL
+
+_conn = None
+
+
 def dbconn(c):
-    conn=pymysql.connect(host=c["dbhost"],port=c["dbport"],user=c["dbuser"],password=c["dbpass"],
-                         database=c["dbname"],connect_timeout=5,read_timeout=8,write_timeout=8,
-                         cursorclass=pymysql.cursors.DictCursor,autocommit=False)
-    with conn.cursor() as cur:
-        cur.execute("""CREATE TABLE IF NOT EXISTS users (
-          user_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-          email VARCHAR(254) NOT NULL UNIQUE,
-          password_hash VARCHAR(255) NOT NULL,
-          role ENUM('patient','doctor') NOT NULL,
-          full_name VARCHAR(150) NULL,
-          is_active BOOLEAN NOT NULL DEFAULT TRUE,
-          created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-          updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
-        ) ENGINE=InnoDB""")
-        # Keep the legacy column for backward compatibility, but stop requiring or populating it.
-        cur.execute("""SELECT IS_NULLABLE FROM information_schema.COLUMNS
-                       WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='users' AND COLUMN_NAME='full_name'""")
-        legacy_name = cur.fetchone()
-        if legacy_name and legacy_name["IS_NULLABLE"] == "NO":
-            cur.execute("ALTER TABLE users MODIFY full_name VARCHAR(150) NULL")
-        cur.execute("""CREATE TABLE IF NOT EXISTS hospitals (
-          hospital_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-          name VARCHAR(150) NOT NULL,
-          address VARCHAR(500) NULL,
-          city VARCHAR(100) NULL,
-          is_active BOOLEAN NOT NULL DEFAULT TRUE,
-          created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-          UNIQUE KEY uq_hospitals_name_city (name, city)
-        ) ENGINE=InnoDB""")
-        cur.execute("""CREATE TABLE IF NOT EXISTS patients (
-          user_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
-          first_name VARCHAR(75) NOT NULL,
-          last_name VARCHAR(75) NOT NULL,
-          phone VARCHAR(25) NOT NULL,
-          date_of_birth DATE NULL,
-          gender VARCHAR(30) NULL,
-          address VARCHAR(500) NULL,
-          created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-          CONSTRAINT fk_patients_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
-        ) ENGINE=InnoDB""")
-        cur.execute("""CREATE TABLE IF NOT EXISTS doctors (
-          user_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
-          first_name VARCHAR(75) NOT NULL,
-          last_name VARCHAR(75) NOT NULL,
-          phone VARCHAR(25) NOT NULL,
-          specialization VARCHAR(120) NOT NULL,
-          license_number VARCHAR(32) NOT NULL UNIQUE,
-          hospital_id BIGINT UNSIGNED NOT NULL,
-          qualification VARCHAR(150) NOT NULL,
-          experience_years SMALLINT UNSIGNED NOT NULL DEFAULT 0,
-          created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-          CONSTRAINT fk_doctors_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-          CONSTRAINT fk_doctors_hospital FOREIGN KEY (hospital_id) REFERENCES hospitals(hospital_id)
-        ) ENGINE=InnoDB""")
-        ensure_milestone3_schema(cur)
-    conn.commit()
-    return conn
-def table(name):
-    return ddb.Table(name)
-def auth_table():
-    return table(f"MediSlot-{os.environ.get('ENVIRONMENT','dev')}-AuthTokens")
+    """Return an open connection. A warm Lambda re-uses the one it opened before (saves a TCP + login per request)."""
+    global _conn
+    if _conn is not None:
+        try:
+            _conn.ping(reconnect=True)
+            return _conn
+        except Exception:
+            _conn = None
+    _conn = pymysql.connect(host=c['dbhost'], port=c['dbport'], user=c['dbuser'], password=c['dbpass'],
+                            database=c['dbname'], connect_timeout=5, read_timeout=8, write_timeout=8,
+                            cursorclass=pymysql.cursors.DictCursor, autocommit=False)
+    return _conn
+
+
+def release(conn):
+    """Call in `finally` instead of close(): ends any open transaction but keeps the connection for the next request."""
+    global _conn
+    if conn is None:
+        return
+    try:
+        conn.rollback()           # never leave a transaction (or its old snapshot) open between requests
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        if conn is _conn:
+            _conn = None
+
+
+# --------------------------------------------------------------------------- logging (CloudWatch)
+
+def emit(level, message, correlation_id=None, **fields):
+    """One JSON line per event, so CloudWatch Logs Insights can filter on any field."""
+    payload = {'level': level.upper(), 'message': message, 'correlationId': correlation_id or str(uuid.uuid4()),
+               **{k: v for k, v in fields.items() if v is not None}}
+    getattr(log, level if level in ('info', 'warning', 'error') else 'info')(json.dumps(payload, default=str))
+
+
+def logged(function):
+    """Decorator for every Lambda handler: logs one line for EVERY request, whether it succeeds or fails.
+
+    status < 400 -> INFO  "request_succeeded"
+    status 4xx   -> WARNING "request_rejected" (with the message sent to the client)
+    status 5xx or an exception -> ERROR "request_failed" (with the error type and stack trace)
+    """
+    def decorate(handler):
+        @functools.wraps(handler)
+        def wrapper(event, context):
+            event = event or {}
+            started = time.time()
+            cid = correlation(event)
+            who = (event.get('requestContext') or {}).get('authorizer') or {}
+            route = (f"{event.get('httpMethod', '')} {event.get('resource') or event.get('path', '')}".strip()
+                     or f"invoke:{event.get('action') or 'scheduled'}")
+            base = {'function': function, 'route': route, 'userId': who.get('userId'), 'role': who.get('role'),
+                    'requestId': getattr(context, 'aws_request_id', None)}
+            try:
+                result = handler(event, context)
+            except Exception as exc:
+                emit('error', 'request_failed', cid, **base, status=500, errorType=type(exc).__name__,
+                     error=str(exc)[:500], stack=traceback.format_exc()[-3000:],
+                     durationMs=int((time.time() - started) * 1000))
+                raise
+            status = result.get('statusCode') if isinstance(result, dict) else None
+            status = status if isinstance(status, int) else 200
+            fields = dict(base, status=status, durationMs=int((time.time() - started) * 1000))
+            if status >= 500:
+                emit('error', 'request_failed', cid, **fields, reason=_message(result))
+            elif status >= 400:
+                emit('warning', 'request_rejected', cid, **fields, reason=_message(result))
+            else:
+                emit('info', 'request_succeeded', cid, **fields)
+            return result
+        return wrapper
+    return decorate
+
+
+def _message(result):
+    try:
+        data = result.get('body')
+        data = json.loads(data) if isinstance(data, str) else data
+        return str(data.get('message'))[:300] if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- HTTP helpers
+
+def response(status, body):
+    return {'statusCode': status, 'headers': {'content-type': 'application/json', 'cache-control': 'no-store'},
+            'body': json.dumps(body, default=str)}
+
+
 def token_hash(raw):
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def body(event):
     try:
-        value=event.get("body") or "{}"
-        if event.get("isBase64Encoded"): import base64; value=base64.b64decode(value).decode()
+        value = event.get('body') or '{}'
+        if event.get('isBase64Encoded'):
+            value = base64.b64decode(value).decode()
         return json.loads(value)
-    except Exception: return None
+    except Exception:
+        return None
+
+
 def correlation(event):
-    return (event.get("headers") or {}).get("x-correlation-id") or (event.get("requestContext") or {}).get("requestId") or str(uuid.uuid4())
+    headers = {str(k).lower(): v for k, v in (event.get('headers') or {}).items()}
+    return (headers.get('x-correlation-id') or event.get('correlationId')
+            or (event.get('requestContext') or {}).get('requestId') or str(uuid.uuid4()))

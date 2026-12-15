@@ -1,0 +1,286 @@
+{# Patient portal. Two pages share this file:
+     view == 'doctor'  -> one doctor's profile, fees, free seats and the Book buttons   (route /patient/doctors/<id>)
+     otherwise         -> tabs: Find a doctor, My appointments, Refunds, My profile (route /patient/dashboard) #}
+{% extends 'base.html' %}
+{% block title %}{{ doctor.name if view == 'doctor' else 'Find a doctor' }} · MediSlot{% endblock %}
+{% block content %}
+<main class="shell dashboard" style="padding-top:0">
+
+{% if view == 'reschedule' %}
+{# ===================================================================== Reschedule (Milestone 6) #}
+<p><a class="teal-link" href="{{ url_for('patient_dashboard', tab='appointments') }}">← Back to my appointments</a></p>
+<section class="dash-card">
+  <h2 class="mt-0">Reschedule {{ appt.reference }}</h2>
+  <p class="muted">{{ appt.doctor.name }} · {{ appt.consultation.label }} · now on <b>{{ appt.when }}</b></p>
+  <p class="hint">Pick another free slot of the same doctor and consultation. Rescheduling is free, allowed up to 6 hours before the appointment, at most twice per appointment (rescheduled so far: {{ appt.rescheduleCount or 0 }}). Your current seat is kept until the new one is confirmed.</p>
+  {% for day in days %}
+  <div class="day-row"><div class="day-tag"><b>{{ day.label }}</b><small>{{ day.slots|length }} free</small></div>
+    <div class="seat-grid">{% for s in day.slots %}
+      <form method="post" action="{{ url_for('patient_dashboard') }}" class="seat-card" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Moving…'">
+        <span class="t">{{ s.start12 }}</span><span class="s">{{ s.freeSeats }} of {{ s.capacity }} free</span>
+        <input type="hidden" name="action" value="reschedule"><input type="hidden" name="appointment_id" value="{{ appt.appointmentId }}">
+        <input type="hidden" name="slot_id" value="{{ s.slotId }}"><button class="primary small" type="submit">Move here</button></form>
+    {% endfor %}</div></div>
+  {% else %}<div class="empty-state"><h3>No other free slots in the next two weeks.</h3></div>{% endfor %}
+</section>
+{% elif view == 'doctor' %}
+{# ===================================================================== Doctor page #}
+<p style="margin:22px 0 0"><a href="javascript:history.back()" class="teal-link">← Back to results</a></p>
+<section class="doc-hero">
+  <div class="avatar">{% if doctor.photoUrl %}<img src="{{ doctor.photoUrl }}" alt="Photo of {{ doctor.name }}" onerror="this.remove()">{% endif %}<span>{{ (doctor.firstName[:1] ~ doctor.lastName[:1])|upper }}</span></div>
+  <div><span class="eyebrow">{{ doctor.specialization }}</span><h1>{{ doctor.name }}</h1>
+    <p class="sub">{{ doctor.qualification }} · {{ doctor.experienceYears }} years' experience{% if doctor.languages %} · speaks {{ doctor.languages }}{% endif %}</p>
+    <div class="doc-facts" style="margin-top:10px"><span class="fact">🏥 {{ doctor.hospital.name }}</span>{% if doctor.hospital.city %}<span class="fact">📍 {{ doctor.hospital.city }}</span>{% endif %}{% if doctor.hospital.address %}<span class="fact">{{ doctor.hospital.address }}</span>{% endif %}<span class="fact">🕑 {{ doctor.timezone }}</span></div></div>
+  {% if doctor.nextOpenSlot %}
+  <div class="next-open"><small>Next free slot</small><b>{{ doctor.nextOpenSlot.date }} · {{ next_open_time }}</b><span style="font-size:12px">{{ doctor.nextOpenSlot.label }} · {{ doctor.nextOpenSlot.freeSeats }} seat{{ '' if doctor.nextOpenSlot.freeSeats == 1 else 's' }} free</span></div>
+  {% else %}
+  <div class="next-open none"><small>Next free slot</small><b>{{ 'Not set up yet' if doctor.bookingStatus == 'NOT_CONFIGURED' else 'None in 14 days' }}</b></div>
+  {% endif %}
+</section>
+
+<section class="dash-card"><h2 class="mt-0">Consultation types &amp; fees</h2>
+{% if doctor.consultationTypes %}
+  <div class="type-grid">{% for t in doctor.consultationTypes %}<div class="type-card"><b>{{ t.label }}</b><div class="price">₹{{ t.fee }}</div><small>{{ t.durationMinutes }} min · {% if t.groupSession %}group session, up to {{ t.seatsPerSlot }} patients{% else %}one-to-one{% endif %}</small></div>{% endfor %}</div>
+  {% if doctor.feeRange and doctor.feeRange.min != doctor.feeRange.max %}<p class="hint" style="margin-top:10px">Fees range from ₹{{ doctor.feeRange.min }} to ₹{{ doctor.feeRange.max }}.</p>{% endif %}
+{% else %}<p class="empty">This doctor has not published any consultation types yet.</p>{% endif %}
+</section>
+
+<section class="dash-card">
+<div class="slot-tools">
+  <div><h2 class="m-0">Free seats</h2><p class="hint" style="margin:4px 0 0">{{ start.strftime('%a %d %b') }} – {{ end.strftime('%a %d %b %Y') }} · times in {{ doctor.timezone }}</p></div>
+  <div class="week-nav"><a class="ghost{{ '' if prev_week else ' disabled' }}" href="{{ prev_week or '#' }}">← Earlier</a><a class="ghost{{ '' if next_week else ' disabled' }}" href="{{ next_week or '#' }}">Later →</a></div>
+</div>
+<form method="get" class="slot-tools" style="justify-content:flex-start"><input type="hidden" name="from" value="{{ start.isoformat() }}">
+  <select name="type" aria-label="Consultation type" onchange="this.form.submit()"><option value="">All consultation types</option>
+    {% for t in doctor.consultationTypes %}<option value="{{ t.consultationTypeId }}" {{ 'selected' if type_id == t.consultationTypeId|string else '' }}>{{ t.label }} · ₹{{ t.fee }}</option>{% endfor %}</select>
+  <label class="toggle"><input type="checkbox" name="free" value="1" {{ 'checked' if only_free else '' }} onchange="this.form.submit()" style="width:auto;margin:0"> Only slots with free seats</label>
+  <noscript><button class="ghost">Apply</button></noscript>
+</form>
+{% if slot_error %}<div class="alert error">{{ slot_error }}</div>
+{% elif slots %}
+  <div class="chips"><span class="chip">{{ slots.summary.bookableSlots }} open slot{{ '' if slots.summary.bookableSlots == 1 else 's' }}</span><span class="chip">{{ slots.summary.freeSeats }} free seat{{ '' if slots.summary.freeSeats == 1 else 's' }}</span>{% for n in slots.notices %}<span class="chip notice-chip">{{ n }}</span>{% endfor %}</div>
+  {% for day in slots.days %}
+  <div class="day-row"><div class="day-tag"><b>{{ day.label }}</b><small>{% if day.openSlots %}{{ day.freeSeats }} free{% elif day.closed %}closed{% elif day.fullyBooked %}full{% else %}—{% endif %}</small></div>
+    {% if day.slots %}<div class="seat-grid">{% for s in day.slots %}
+      <div class="seat-card{{ ' full' if s.freeSeats == 0 else '' }}"><span class="t">{{ s.start12 }}</span><span class="k">{{ s.label }} · {{ s.durationMinutes }} min · ₹{{ s.fee }}</span>
+        <span class="seat-dots" aria-hidden="true">{% for i in range(s.capacity) %}<i class="{{ 'free' if i < s.freeSeats else '' }}"></i>{% endfor %}</span>
+        <span class="s">{% if s.freeSeats %}{{ s.freeSeats }} of {{ s.capacity }} seat{{ '' if s.capacity == 1 else 's' }} free{% else %}Full{% endif %}</span>
+        {% if s.freeSeats and s.slotId %}<details class="book-box"><summary>Book ↗</summary>
+          <form method="post" action="{{ url_for('patient_dashboard') }}" class="book-form" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Booking…'">
+            <input type="hidden" name="action" value="book"><input type="hidden" name="slot_id" value="{{ s.slotId }}">
+            <input type="hidden" name="doctor_id" value="{{ doctor.doctorId }}"><input type="hidden" name="idem_key" value="{{ s.idem_key }}">
+            <button class="primary" type="submit">Confirm · ₹{{ s.fee }}</button>
+          </form></details>
+        {% elif s.status == 'FULL' and s.slotId %}<form method="post" action="{{ url_for('patient_dashboard') }}" class="inline waitlist-form">
+            <input type="hidden" name="action" value="join_waitlist"><input type="hidden" name="slot_id" value="{{ s.slotId }}">
+            <input type="hidden" name="doctor_id" value="{{ doctor.doctorId }}">
+            <button class="ghost small" type="submit">Join waitlist</button></form>{% endif %}</div>{% endfor %}</div>
+    {% elif day.closed %}<div class="day-note closed">The doctor is not seeing patients this day.</div>
+    {% elif day.fullyBooked %}<div class="day-note full">Every slot is taken. Untick "free seats only" to see full slots and join a waitlist.</div>
+    {% else %}<div class="day-note">No consultations scheduled.</div>{% endif %}
+  </div>
+  {% endfor %}
+  <p class="hint" style="margin-top:14px">Seat counts are live. If two people book the last seat at the same moment, exactly one gets it and the other is told straight away. A full slot has a waitlist: when a seat frees up it is held for the first patient in line for a few minutes.</p>
+{% endif %}
+</section>
+
+{% else %}
+{# ===================================================================== Dashboard header + tabs #}
+{% set done = 4 - (profile.get('missingFields') or [])|length %}
+<div class="pt-hero">
+  <div><span class="eyebrow warm"><span class="dot"></span> Patient space</span><h1>Hello, {{ (profile.get('firstName') or 'there')|title }}.</h1>
+    <p>Find a doctor, check their fees and see live free seats for the next 30 days.</p></div>
+  {% if profile %}<a class="meter" href="{{ url_for('patient_dashboard', tab='profile') }}"><b>Profile {{ done * 25 }}% complete</b>
+    <small>{% if profile.get('profileComplete') %}Ready for booking{% else %}Add: {{ (profile.get('missingFields') or [])|join(', ')|replace('dateOfBirth','date of birth')|replace('emergencyContactPhone','emergency contact') }}{% endif %}</small>
+    <div class="meter-bar"><i style="width:{{ done * 25 }}%"></i></div></a>{% endif %}
+</div>
+{# The section tabs now live in the top bar (templates/base.html). #}
+
+{% if active == 'find' %}
+{# ===================================================================== Find a doctor #}
+<form class="filter-card" method="get" action="{{ url_for('patient_dashboard') }}" role="search">
+  <input type="hidden" name="tab" value="find"><input type="hidden" name="searched" value="1">
+  <div class="filter-grid">
+    <div><label for="f-name">Doctor name</label><input id="f-name" name="name" value="{{ state.name }}" placeholder="e.g. Rao or Dr Asha" maxlength="75"></div>
+    <div><label for="f-spec">Specialisation</label><select id="f-spec" name="specialization"><option value="">Any</option>
+      {% for sp in options.get('specializations', []) %}<option {{ 'selected' if state.specialization == sp else '' }}>{{ sp }}</option>{% endfor %}
+      {% if state.specialization and state.specialization not in options.get('specializations', []) %}<option selected>{{ state.specialization }}</option>{% endif %}</select></div>
+    <div><label for="f-hosp">Hospital</label><select id="f-hosp" name="hospital_id"><option value="">Any</option>
+      {% for h in options.get('hospitals', []) %}<option value="{{ h.hospitalId }}" {{ 'selected' if state.hospital_id == h.hospitalId|string else '' }}>{{ h.name }}{{ ' · ' ~ h.city if h.city else '' }}</option>{% endfor %}</select></div>
+    <div><label for="f-city">City</label><select id="f-city" name="city"><option value="">Any</option>
+      {% for c in options.get('cities', []) %}<option {{ 'selected' if state.city|lower == c|lower else '' }}>{{ c }}</option>{% endfor %}
+      {% if state.city and state.city|lower not in options.get('cities', [])|map('lower')|list %}<option selected>{{ state.city }}</option>{% endif %}</select></div>
+    <div class="go"><button class="btn-lime" type="submit">Search ↗</button></div>
+  </div>
+  {% set chips = [('name', state.name), ('specialization', state.specialization), ('hospital_id', state.hospital_id), ('city', state.city)] %}
+  {% if state.name or state.specialization or state.hospital_id or state.city %}<div class="active-filters">
+    {% for key, value in chips if value %}{% set rest = {} %}{% for k2, v2 in chips if k2 != key and v2 %}{% set _ = rest.update({k2: v2}) %}{% endfor %}
+    <a href="{{ url_for('patient_dashboard', tab='find', searched='1', **rest) }}" title="Remove this filter">{{ 'Hospital #' ~ value if key == 'hospital_id' else value }} ✕</a>{% endfor %}
+    <a href="{{ url_for('patient_dashboard', tab='find', searched='1') }}">Clear all</a></div>{% endif %}
+  {% if state.first_visit and state.city %}<div class="active-filters" style="margin-top:8px;color:#b6c9c8">Showing doctors in your city first.</div>{% endif %}
+</form>
+
+{% if search_error %}<div class="alert error">{{ search_error }}</div>
+{% elif results %}
+  <div class="result-meta"><span><b style="color:var(--ink)">{{ results.totalMatches }}</b> doctor{{ '' if results.totalMatches == 1 else 's' }} found · page {{ page_no }}</span><span>Sorted by surname</span></div>
+  {% if results['items'] %}
+  <div class="doc-grid">{% for d in results['items'] %}
+    <article class="doc-card">
+      <div class="doc-top"><div class="avatar sm">{% if d.photoUrl %}<img src="{{ d.photoUrl }}" alt="" onerror="this.remove()">{% endif %}<span>{{ (d.firstName[:1] ~ d.lastName[:1])|upper }}</span></div>
+        <div><h3>{{ d.name }}</h3><p>{{ d.specialization }} · {{ d.qualification }}</p></div></div>
+      <div class="doc-facts"><span class="fact">🏥 {{ d.hospital.name }}</span>{% if d.hospital.city %}<span class="fact">📍 {{ d.hospital.city }}</span>{% endif %}<span class="fact">{{ d.experienceYears }} yrs</span>
+        {% if d.acceptingBookings %}<span class="fact fee">from ₹{{ d.feeFrom }}</span>{% else %}<span class="fact off">Not taking bookings yet</span>{% endif %}</div>
+      {% if d.consultationTypes %}<div class="doc-facts">{% for t in d.consultationTypes %}<span class="chip">{{ t }}</span>{% endfor %}</div>{% endif %}
+      <a class="primary" href="{{ url_for('patient_doctor', doctor_id=d.doctorId) }}">Profile &amp; free slots ↗</a>
+    </article>{% endfor %}
+  </div>
+  <div class="pager"><a class="ghost{{ '' if prev_link else ' disabled' }}" href="{{ prev_link or '#' }}">← Previous</a><span class="muted" style="font-size:13px">Showing {{ results.page.returned }} of {{ results.totalMatches }}</span><a class="ghost{{ '' if next_link else ' disabled' }}" href="{{ next_link or '#' }}">Next →</a></div>
+  {% else %}
+  <div class="empty-state"><h3>No doctors match all of these filters.</h3><p>Try removing one filter, or search by surname only.</p>
+    {% if state.city %}<p><a class="ghost" href="{{ url_for('patient_dashboard', tab='find', searched='1', name=state.name, specialization=state.specialization) }}">Search every city</a></p>{% endif %}</div>
+  {% endif %}
+{% endif %}
+
+{% elif active == 'appointments' %}
+{# ===================================================================== My appointments (Milestone 5) #}
+{% if booking.error %}<div class="alert error">{{ booking.error }}</div>{% endif %}
+<section class="dash-card"><h2 class="mt-0">Upcoming</h2>
+{% for a in booking.upcoming %}
+  <article class="appt-card">
+    <div class="appt-main">
+      <div class="appt-when"><b>{{ a.when }}</b><small>to {{ a.until }} · {{ a.timezone }}</small></div>
+      <div><h3>{{ a.doctor.name }}</h3><p class="muted">{{ a.consultation.label }} · {{ a.doctor.hospital.name }} · ₹{{ a.fee }}</p>
+        <div class="doc-facts"><span class="chip">{{ a.reference }}</span>{% if a.rescheduleCount %}<span class="chip">rescheduled {{ a.rescheduleCount }}×</span>{% endif %}
+          <a class="ghost small" href="{{ url_for('patient_reschedule', appointment_id=a.appointmentId) }}">Reschedule</a></div></div>
+    </div>
+    {% set c = a.cancellation %}
+    {% if c and c.cancellable %}
+    <div class="refund-strip">
+      <p><b>Cancel now:</b> ₹{{ c.refundAmount }} back ({{ c.refundPercent }}% · {{ tier_labels.get(c.tier, c.tier) }})</p>
+      <ol class="tier-line">{% for t in c.schedule %}<li class="{{ 'now' if t.tier == c.tier else '' }}"><b>{{ t.refundPercent }}%</b> ₹{{ t.refundAmount }}<small>{% if t.cancelBy %}until {{ t.by_label }}{% else %}until start{% endif %}</small></li>{% endfor %}</ol>
+      <form method="post" class="inline" onsubmit="return confirm('Cancel {{ a.reference }}? You get ₹{{ c.refundAmount }} back.')">
+        <input type="hidden" name="action" value="cancel_appointment"><input type="hidden" name="appointment_id" value="{{ a.appointmentId }}">
+        <input name="reason" maxlength="300" placeholder="Reason (optional)" aria-label="Reason"><button class="danger" type="submit">Cancel appointment</button></form>
+    </div>
+    {% elif c %}<p class="hint">{{ c.reason }}</p>
+    {% else %}<p class="hint">Cancellation is paused for a moment (refund policy unavailable). Please try again shortly.</p>{% endif %}
+  </article>
+{% else %}<div class="empty-state"><h3>No upcoming appointments.</h3><p><a class="primary" href="{{ url_for('patient_dashboard', tab='find') }}">Find a doctor ↗</a></p></div>{% endfor %}
+</section>
+{% set hf = booking.get('filter', 'all') %}{% set counts = booking.get('counts') or {} %}
+{% if counts.get('all') or hf != 'all' %}
+<section class="dash-card"><h2 class="mt-0">History</h2>
+<nav class="history-filter" aria-label="Filter appointment history">{% for key, label in booking.get('filters', []) %}
+  <a class="{{ 'on' if key == hf else '' }}" href="{{ url_for('patient_dashboard', tab='appointments', history=key) }}" {{ 'aria-current="page"' if key == hf else '' }}>{{ label }}<small>{{ counts.get(key, 0) }}</small></a>{% endfor %}
+</nav>
+{% if booking.history %}
+<table><thead><tr><th>When</th><th>Doctor</th><th>Status</th><th>Refund</th></tr></thead><tbody>
+{% for a in booking.history %}<tr><td>{{ a.when }}</td><td>{{ a.doctor.name }}<br><small class="muted">{{ a.consultation.label }} · {{ a.reference }}</small></td>
+  <td><span class="status-pill {{ a.status|lower }}">{{ {'CONFIRMED': 'Confirmed', 'COMPLETED': 'Completed', 'NO_SHOW': 'No-show', 'CANCELLED_BY_PATIENT': 'Cancelled by you', 'CANCELLED_BY_DOCTOR': 'Cancelled by doctor'}.get(a.status, a.status) }}</span>
+    {% if a.status.startswith('CANCELLED') and a.updatedAt %}<br><small class="muted">on {{ a.updatedAt[:10] }}</small>{% endif %}</td>
+  <td>{% if a.refund %}₹{{ a.refund.refundAmount }} <small class="muted">({{ a.refund.refundPercent }}%)</small>{% else %}—{% endif %}</td></tr>{% endfor %}
+</tbody></table>
+{% else %}<p class="empty">{{ 'You have no cancelled appointments.' if hf == 'cancelled' else 'Nothing here yet.' }}</p>{% endif %}
+</section>{% endif %}
+
+{% elif active == 'waitlists' %}
+{# ===================================================================== Waitlists + hold offers (Milestone 6) #}
+{% if booking.error %}<div class="alert error">{{ booking.error }}</div>{% endif %}
+<section class="dash-card">
+<div class="sched-head">
+  <div><h2 class="m-0">Waitlists</h2>
+    <p class="hint" style="margin:6px 0 0">When a seat frees up in a full slot, it is held for the first patient in line. Accept before the hold runs out or it moves to the next patient.</p></div>
+  <div class="sched-stats"><span><b>{{ booking.waitlists|length }}</b> of {{ booking.cap }} waitlists</span><span><b>{{ booking.pendingOffers }}</b> seat{{ '' if booking.pendingOffers == 1 else 's' }} held for you</span></div>
+</div>
+{% for w in booking.waitlists %}
+  <article class="appt-card{{ ' offer-live' if w.offer else '' }}">
+    <div class="appt-main">
+      <div class="appt-when"><b>{{ w.when }}</b><small>{{ w.timezone }}</small></div>
+      <div><h3>{{ w.doctor.name }}</h3><p class="muted">{{ w.consultation.label }}{% if w.consultation.fee %} · ₹{{ w.consultation.fee }}{% endif %}</p>
+        <div class="doc-facts">{% if w.offer %}<span class="chip offer-chip">Seat held for you until {{ w.offer.until }} ({{ w.offer.minutes }} min left)</span>
+          {% else %}<span class="chip">Position {{ w.position or '-' }} of {{ w.waiting }}</span>{% endif %}</div></div>
+    </div>
+    <div class="row-actions">
+      {% if w.offer %}
+      <form method="post" class="inline"><input type="hidden" name="action" value="accept_offer"><input type="hidden" name="token" value="{{ w.offer.offerId }}"><button class="primary" type="submit">Accept and book</button></form>
+      <form method="post" class="inline" onsubmit="return confirm('Decline this seat? It goes to the next patient.')"><input type="hidden" name="action" value="decline_offer"><input type="hidden" name="token" value="{{ w.offer.offerId }}"><button class="ghost" type="submit">Decline</button></form>
+      {% endif %}
+      <form method="post" class="inline" onsubmit="return confirm('Leave this waitlist?')"><input type="hidden" name="action" value="leave_waitlist"><input type="hidden" name="token" value="{{ w.waitlistId }}"><button class="ghost" type="submit">Leave waitlist</button></form>
+    </div>
+  </article>
+{% else %}<div class="empty-state"><h3>You are not on any waitlist.</h3><p class="hint">Open a doctor, untick "free seats only" and press <b>Join waitlist</b> on a full slot.</p></div>{% endfor %}
+</section>
+
+{% elif active == 'cancelled' %}
+{# ===================================================================== Cancelled appointments #}
+<section class="dash-card">
+<div class="sched-head">
+  <div><h2 class="m-0">Cancelled appointments</h2>
+    <p class="hint" style="margin:6px 0 0">Appointments cancelled by you or by the doctor, with what was refunded.</p></div>
+  <div class="sched-stats"><span><b>{{ booking.history|length }}</b> cancelled</span><span><b>₹{{ booking.get('refunded', '0.00') }}</b> refunded</span></div>
+</div>
+{% if booking.error %}<div class="alert error">{{ booking.error }}</div>{% endif %}
+{% if booking.history %}
+<table><thead><tr><th>Appointment</th><th>Doctor</th><th>Cancelled by</th><th>Refund</th></tr></thead><tbody>
+{% for a in booking.history %}<tr>
+  <td>{{ a.when }}<br><small class="muted">{{ a.consultation.label }} · {{ a.reference }}</small></td>
+  <td>{{ a.doctor.name }}<br><small class="muted">{{ a.doctor.hospital.name }}</small></td>
+  <td><span class="status-pill cancelled">{{ 'You' if a.status == 'CANCELLED_BY_PATIENT' else 'Doctor' }}</span>{% if a.updatedAt %}<br><small class="muted">on {{ a.updatedAt[:10] }}</small>{% endif %}</td>
+  <td>{% if a.refund %}<b>₹{{ a.refund.refundAmount }}</b> <small class="muted">({{ a.refund.refundPercent }}%)</small>{% else %}—{% endif %}</td>
+</tr>{% endfor %}
+</tbody></table>
+{% else %}<div class="empty-state"><h3>No cancelled appointments.</h3></div>{% endif %}
+</section>
+
+{% elif active == 'refunds' %}
+{# ===================================================================== Refund ledger (Milestone 5) #}
+<section class="dash-card"><h2 class="mt-0">Refunds</h2>
+{% if booking.error %}<div class="alert error">{{ booking.error }}</div>
+{% elif booking.refunds and booking.refunds['items'] %}
+  <div class="chips"><span class="chip">{{ booking.refunds.count }} refund{{ '' if booking.refunds.count == 1 else 's' }}</span><span class="chip">₹{{ booking.refunds.totalRefunded }} returned in total</span></div>
+  <table><thead><tr><th>Appointment</th><th>Recorded</th><th>Tier</th><th>Paid</th><th>Refund</th></tr></thead><tbody>
+  {% for r in booking.refunds['items'] %}<tr><td>{{ r.doctor }}<br><small class="muted">{{ r.consultation }} · {{ r.when }} · {{ r.reference }}</small></td>
+    <td>{{ r.recorded }}<br><small class="muted">{{ {'PATIENT_CANCEL': 'you cancelled', 'DOCTOR_CANCEL': 'doctor cancelled', 'NO_SHOW': 'no-show'}.get(r.reason, r.reason) }}</small></td><td><span class="status-pill">{{ tier_labels.get(r.tier, r.tier) }}</span><br><small class="muted">{{ r.refundPercent }}%</small></td>
+    <td>₹{{ r.amountPaid }}</td><td><b>₹{{ r.refundAmount }}</b></td></tr>{% endfor %}
+  </tbody></table>
+  <p class="hint">Each cancellation has exactly one ledger entry, so nothing is ever refunded twice.</p>
+{% else %}<p class="empty">No refunds yet.</p>{% endif %}
+</section>
+
+{% else %}
+{# ===================================================================== My profile #}
+<section class="dash-card">
+<h2 class="mt-0">My profile</h2>
+{% if profile %}
+<p class="muted" style="margin-top:-6px">Signed in as <b style="color:var(--ink)">{{ profile.get('email') }}</b> · patient #{{ profile.get('patientId') }} · version {{ profile.get('version') }}</p>
+<form method="post"><input type="hidden" name="action" value="profile"><input type="hidden" name="version" value="{{ profile.get('version') }}">
+  <div class="profile-grid">
+    <div><label for="pf-first">First name <span class="req">*</span></label><input id="pf-first" name="first_name" value="{{ profile.get('firstName') or '' }}" maxlength="75" required></div>
+    <div><label for="pf-last">Last name <span class="req">*</span></label><input id="pf-last" name="last_name" value="{{ profile.get('lastName') or '' }}" maxlength="75" required></div>
+    <div><label for="pf-email">Email</label><input id="pf-email" value="{{ profile.get('email') or '' }}" class="readonly" readonly title="Email is your sign-in and cannot be changed here"></div>
+    <div><label for="pf-phone">Phone <span class="req">*</span></label><input id="pf-phone" name="phone" type="tel" value="{{ profile.get('phone') or '' }}" maxlength="25" required></div>
+    <div><label for="pf-dob">Date of birth</label><input id="pf-dob" name="date_of_birth" type="date" value="{{ profile.get('dateOfBirth') or '' }}"></div>
+    <div><label for="pf-gender">Gender</label><select id="pf-gender" name="gender"><option value="">Not set</option>{% for g in genders %}<option {{ 'selected' if profile.get('gender') == g else '' }}>{{ g }}</option>{% endfor %}</select></div>
+    <div><label for="pf-city">City</label><input id="pf-city" name="city" value="{{ profile.get('city') or '' }}" maxlength="100"></div>
+    <div><label for="pf-blood">Blood group</label><select id="pf-blood" name="blood_group"><option value="">Not set</option>{% for b in blood_groups %}<option {{ 'selected' if profile.get('bloodGroup') == b else '' }}>{{ b }}</option>{% endfor %}</select></div>
+    <div style="grid-column:1/-1"><label for="pf-address">Address</label><input id="pf-address" name="address" value="{{ profile.get('address') or '' }}" maxlength="500"></div>
+    <div><label for="pf-ecn">Emergency contact name</label><input id="pf-ecn" name="emergency_contact_name" value="{{ profile.get('emergencyContactName') or '' }}" maxlength="150"></div>
+    <div><label for="pf-ecp">Emergency contact phone</label><input id="pf-ecp" name="emergency_contact_phone" type="tel" value="{{ profile.get('emergencyContactPhone') or '' }}" maxlength="25"></div>
+  </div>
+  <button class="primary">Save profile</button> <span class="hint" style="margin-left:10px">Last saved {{ (profile.get('updatedAt') or '')[:16]|replace('T', ' ') }} UTC</span>
+</form>
+{% else %}
+<div class="empty-state"><h3>Your profile could not be loaded.</h3><p>Refresh the page, or sign out and in again.</p></div>
+{% endif %}
+</section>
+{% if profile %}
+<section class="danger-zone"><h3>Delete my account</h3>
+  <p>This erases your profile details and closes your account. You will be signed out on every device that uses this session. This cannot be undone.</p>
+  <form method="post" class="inline" onsubmit="return confirm('Delete your MediSlot account permanently?')"><input type="hidden" name="action" value="delete_account">
+    <input name="confirm" placeholder="Type DELETE" autocomplete="off" aria-label="Type DELETE to confirm" pattern="DELETE" required><button class="danger" type="submit">Delete account</button></form>
+</section>
+{% endif %}
+{% endif %}
+{% endif %}
+</main>
+{% endblock %}

@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: MediSlot API, doctor scheduling and rolling slot materializer Lambdas.
+Description: MediSlot API, doctor scheduling, patient domain, booking engine and rolling slot materializer Lambdas.
 Parameters:
   Environment:
     Type: String
@@ -7,6 +7,11 @@ Parameters:
     AllowedValues: [dev, test, prod]
   ArtifactBucket: {Type: String}
   ArtifactPrefix: {Type: String}
+  FaultInjection:
+    Type: String
+    Default: disabled
+    AllowedValues: [enabled, disabled]
+    Description: enabled (dev only) lets a reschedule request carry X-Fault-Injection to force a saga failure.
 Resources:
   LambdaExecutionBasePolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -21,8 +26,13 @@ Resources:
           - Effect: Allow
             Action: [logs:CreateLogStream, logs:PutLogEvents]
             Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/medislot-${Environment}-*:*'
+          # AWS requirement: Lambda VPC networking actions do not support resource-level permissions.
           - Effect: Allow
             Action: [ec2:CreateNetworkInterface, ec2:DescribeNetworkInterfaces, ec2:DeleteNetworkInterface, ec2:AssignPrivateIpAddresses, ec2:UnassignPrivateIpAddresses]
+            Resource: '*'
+          # AWS requirement: X-Ray trace upload does not support resource-level permissions (Milestone 7 tracing).
+          - Effect: Allow
+            Action: [xray:PutTraceSegments, xray:PutTelemetryRecords]
             Resource: '*'
   AuthenticationRole:
     Type: AWS::IAM::Role
@@ -43,7 +53,8 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-AuthTokens'
               - Effect: Allow
                 Action: [kms:Decrypt]
-                Resource: '*'
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition: {StringEquals: {'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com'}}
   AuthorizationRole:
     Type: AWS::IAM::Role
     Properties:
@@ -63,16 +74,19 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-AuthTokens'
               - Effect: Allow
                 Action: [kms:Decrypt]
-                Resource: '*'
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition: {StringEquals: {'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com'}}
   AuthenticationFunction:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub 'medislot-${Environment}-authentication'
       Runtime: python3.12
       Handler: lambda_function.handler
+      TracingConfig: {Mode: Active}
       Role: !GetAtt AuthenticationRole.Arn
-      Timeout: 20
-      MemorySize: 256
+      # 60 s for the one-off "migrate" action. 512 MB doubles the CPU share, which halves bcrypt time on login/sign-up.
+      Timeout: 60
+      MemorySize: 512
       Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Sub '${ArtifactPrefix}/authentication.zip'}
       VpcConfig:
         SecurityGroupIds: [!ImportValue {Fn::Sub: 'MediSlot-${Environment}-LambdaSecurityGroupId'}]
@@ -86,6 +100,7 @@ Resources:
       FunctionName: !Sub 'medislot-${Environment}-authorization'
       Runtime: python3.12
       Handler: lambda_function.handler
+      TracingConfig: {Mode: Active}
       Role: !GetAtt AuthorizationRole.Arn
       Timeout: 10
       MemorySize: 256
@@ -112,18 +127,19 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${Environment}/*'
               - Effect: Allow
                 Action: [kms:Decrypt]
-                Resource: '*'
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition: {StringEquals: {'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com'}}
               - Effect: Allow
                 Action: [dynamodb:Query, dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:BatchWriteItem]
                 Resource:
                   - !Sub
                     - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SlotsTable}'
                     - SlotsTable: !ImportValue
-                        Fn::Sub: 'MediSlot-${Environment}-SlotsTableName'
+                        Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
                   - !Sub
                     - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SlotsTable}/index/*'
                     - SlotsTable: !ImportValue
-                        Fn::Sub: 'MediSlot-${Environment}-SlotsTableName'
+                        Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
               - Effect: Allow
                 Action: [s3:PutObject, s3:GetObject]
                 Resource: !Sub
@@ -136,6 +152,7 @@ Resources:
       FunctionName: !Sub 'medislot-${Environment}-doctor'
       Runtime: python3.12
       Handler: lambda_function.handler
+      TracingConfig: {Mode: Active}
       Role: !GetAtt DoctorRole.Arn
       Timeout: 28
       MemorySize: 512
@@ -151,7 +168,74 @@ Resources:
           PHOTO_BUCKET: !ImportValue
             Fn::Sub: 'MediSlot-${Environment}-DoctorPhotosBucketName'
           SLOTS_TABLE: !ImportValue
-            Fn::Sub: 'MediSlot-${Environment}-SlotsTableName'
+            Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
+  PatientRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'MediSlot-${Environment}-PatientRole'
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]}
+      ManagedPolicyArns: [!Ref LambdaExecutionBasePolicy]
+      Policies:
+        - PolicyName: PatientRuntimeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ssm:GetParameter]
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${Environment}/*'
+              - Effect: Allow
+                Action: [kms:Decrypt]
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition: {StringEquals: {'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com'}}
+              # GET /doctors/{doctorId}/slots (shared by patients and doctors) is read-only: Query on the LSI, nothing else.
+              - Effect: Allow
+                Action: [dynamodb:Query]
+                Resource:
+                  - !Sub
+                    - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SlotsTable}/index/LSI_DoctorDate'
+                    - SlotsTable: !ImportValue
+                        Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
+              # Account deletion revokes the access token in use and the refresh token the dashboard holds.
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-AuthTokens'
+              # Pre-signed GET links for doctor photos in search results and the public profile.
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${PhotoBucket}/doctors/*'
+                  - PhotoBucket: !ImportValue
+                      Fn::Sub: 'MediSlot-${Environment}-DoctorPhotosBucketName'
+  PatientLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/medislot-${Environment}-patient'
+      RetentionInDays: 30
+  PatientFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PatientLogGroup
+    Properties:
+      FunctionName: !Sub 'medislot-${Environment}-patient'
+      Description: Patient profile CRUD, doctor search, public doctor profile and the shared doctor/patient slots endpoint.
+      Runtime: python3.12
+      Handler: lambda_function.handler
+      TracingConfig: {Mode: Active}
+      Role: !GetAtt PatientRole.Arn
+      Timeout: 28
+      MemorySize: 512
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Sub '${ArtifactPrefix}/patient.zip'}
+      VpcConfig:
+        SecurityGroupIds: [!ImportValue {Fn::Sub: 'MediSlot-${Environment}-LambdaSecurityGroupId'}]
+        SubnetIds:
+          - Fn::ImportValue: !Sub 'MediSlot-${Environment}-PrivateSubnet1Id'
+          - Fn::ImportValue: !Sub 'MediSlot-${Environment}-PrivateSubnet2Id'
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          PHOTO_BUCKET: !ImportValue
+            Fn::Sub: 'MediSlot-${Environment}-DoctorPhotosBucketName'
+          SLOTS_TABLE: !ImportValue
+            Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
   MaterializerRole:
     Type: AWS::IAM::Role
     Properties:
@@ -173,24 +257,27 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${Environment}/*'
               - Effect: Allow
                 Action: [kms:Decrypt]
-                Resource: '*'
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition: {StringEquals: {'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com'}}
               - Effect: Allow
-                Action: [dynamodb:Query, dynamodb:PutItem]
+                # DeleteItem: removes unbooked slots of consultation types that no longer exist.
+                Action: [dynamodb:Query, dynamodb:PutItem, dynamodb:DeleteItem]
                 Resource:
                   - !Sub
                     - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SlotsTable}'
                     - SlotsTable: !ImportValue
-                        Fn::Sub: 'MediSlot-${Environment}-SlotsTableName'
+                        Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
                   - !Sub
                     - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SlotsTable}/index/*'
                     - SlotsTable: !ImportValue
-                        Fn::Sub: 'MediSlot-${Environment}-SlotsTableName'
+                        Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
   MaterializerFunction:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub 'medislot-${Environment}-slot-materializer'
       Runtime: python3.12
       Handler: lambda_function.handler
+      TracingConfig: {Mode: Active}
       Role: !GetAtt MaterializerRole.Arn
       Timeout: 300
       MemorySize: 512
@@ -204,7 +291,7 @@ Resources:
         Variables:
           ENVIRONMENT: !Ref Environment
           SLOTS_TABLE: !ImportValue
-            Fn::Sub: 'MediSlot-${Environment}-SlotsTableName'
+            Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
   MaterializerSchedule:
     Type: AWS::Events::Rule
     Properties:
@@ -286,9 +373,6 @@ Resources:
   DoctorAvailabilityResource:
     Type: AWS::ApiGateway::Resource
     Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorMeResource, PathPart: availability}
-  DoctorScheduleResource:
-    Type: AWS::ApiGateway::Resource
-    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorMeResource, PathPart: schedule}
   DoctorTypesResource:
     Type: AWS::ApiGateway::Resource
     Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorMeResource, PathPart: 'consultation-types'}
@@ -304,6 +388,24 @@ Resources:
   DoctorSlotBlocksResource:
     Type: AWS::ApiGateway::Resource
     Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorMeResource, PathPart: 'slot-blocks'}
+  PatientProfilesResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientResource, PathPart: profiles}
+  PatientProfileItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientProfilesResource, PathPart: '{patientId}'}
+  DirectoryResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !GetAtt RestApi.RootResourceId, PathPart: doctors}
+  DirectoryFiltersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DirectoryResource, PathPart: filters}
+  DirectoryDoctorResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DirectoryResource, PathPart: '{doctorId}'}
+  DirectoryDoctorSlotsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DirectoryDoctorResource, PathPart: slots}
   RegisterPatientMethod:
     Type: AWS::ApiGateway::Method
     Properties:
@@ -361,7 +463,77 @@ Resources:
       HttpMethod: GET
       AuthorizationType: CUSTOM
       AuthorizerId: !Ref ApiAuthorizer
-      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthenticationFunction.Arn}/invocations'}
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  PatientMePostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientMeResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  PatientMePutMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientMeResource
+      HttpMethod: PUT
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  PatientMeDeleteMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientMeResource
+      HttpMethod: DELETE
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  PatientProfileItemGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientProfileItemResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  DirectorySearchGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DirectoryResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  DirectoryFiltersGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DirectoryFiltersResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  DirectoryDoctorGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DirectoryDoctorResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
+  # The ONE slots endpoint, for patients and doctors. No authorizer so signed-out browsing works; the patient
+  # Lambda verifies an optional Bearer token itself and gives the doctor their own full (owner) view.
+  DirectoryDoctorSlotsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DirectoryDoctorSlotsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PatientFunction.Arn}/invocations'}
   DoctorMeMethod:
     Type: AWS::ApiGateway::Method
     Properties:
@@ -404,15 +576,6 @@ Resources:
       RestApiId: !Ref RestApi
       ResourceId: !Ref DoctorAvailabilityResource
       HttpMethod: PUT
-      AuthorizationType: CUSTOM
-      AuthorizerId: !Ref ApiAuthorizer
-      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DoctorFunction.Arn}/invocations'}
-  DoctorScheduleGetMethod:
-    Type: AWS::ApiGateway::Method
-    Properties:
-      RestApiId: !Ref RestApi
-      ResourceId: !Ref DoctorScheduleResource
-      HttpMethod: GET
       AuthorizationType: CUSTOM
       AuthorizerId: !Ref ApiAuthorizer
       Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DoctorFunction.Arn}/invocations'}
@@ -488,10 +651,365 @@ Resources:
       AuthorizationType: CUSTOM
       AuthorizerId: !Ref ApiAuthorizer
       Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DoctorFunction.Arn}/invocations'}
+  # =================================================================== Milestone 5: booking engine
+  BookingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'MediSlot-${Environment}-BookingRole'
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]}
+      ManagedPolicyArns: [!Ref LambdaExecutionBasePolicy]
+      Policies:
+        - PolicyName: BookingRuntimeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ssm:GetParameter]
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/medislot/${Environment}/*'
+              - Effect: Allow
+                Action: [kms:Decrypt]
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition: {StringEquals: {'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com'}}
+              # Seats: read + conditional update only. No PutItem/DeleteItem: the booking engine can never
+              # create or remove a slot, only take or give back a seat under a version check.
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:Query]
+                Resource:
+                  - !Sub
+                    - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SlotsTable}'
+                    - SlotsTable: !ImportValue
+                        Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
+                  - !Sub
+                    - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SlotsTable}/index/*'
+                    - SlotsTable: !ImportValue
+                        Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${IdemTable}'
+                  - IdemTable: !ImportValue
+                      Fn::Sub: 'MediSlot-${Environment}-IdempotencyTableName'
+              - Effect: Allow
+                Action: [events:PutEvents]
+                Resource: !ImportValue
+                  Fn::Sub: 'MediSlot-${Environment}-BookingEventBusArn'
+              # Milestone 6: waitlists, hold offers, reminder markers
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-Waitlist'
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-HoldOffers'
+              - Effect: Allow
+                Action: [dynamodb:Query]
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-HoldOffers/index/GSI_OfferExpiry'
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:DeleteItem]
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/MediSlot-${Environment}-NotificationLog'
+              # Milestone 6: the waitlist-promotions queue (SlotSeatFreed) triggers this function
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility]
+                Resource: !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:medislot-${Environment}-waitlist-promotions'
+  BookingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/medislot-${Environment}-booking'
+      RetentionInDays: 30
+  BookingFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BookingLogGroup
+    Properties:
+      FunctionName: !Sub 'medislot-${Environment}-booking'
+      Description: Booking engine (M5) + reschedule saga steps, waitlists, hold offers, reminders, no-show sweeper (M6).
+      Runtime: python3.12
+      Handler: lambda_function.handler
+      TracingConfig: {Mode: Active}
+      Role: !GetAtt BookingRole.Arn
+      Timeout: 28
+      MemorySize: 512
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Sub '${ArtifactPrefix}/booking.zip'}
+      VpcConfig:
+        SecurityGroupIds: [!ImportValue {Fn::Sub: 'MediSlot-${Environment}-LambdaSecurityGroupId'}]
+        SubnetIds:
+          - Fn::ImportValue: !Sub 'MediSlot-${Environment}-PrivateSubnet1Id'
+          - Fn::ImportValue: !Sub 'MediSlot-${Environment}-PrivateSubnet2Id'
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref Environment
+          SLOTS_TABLE: !ImportValue
+            Fn::Sub: 'MediSlot-${Environment}-DoctorSlotsTableName'
+          IDEMPOTENCY_TABLE: !ImportValue
+            Fn::Sub: 'MediSlot-${Environment}-IdempotencyTableName'
+          EVENT_BUS_NAME: !ImportValue
+            Fn::Sub: 'MediSlot-${Environment}-BookingEventBusName'
+          WAITLIST_TABLE: !Sub 'MediSlot-${Environment}-Waitlist'
+          HOLD_OFFERS_TABLE: !Sub 'MediSlot-${Environment}-HoldOffers'
+          NOTIFICATION_LOG_TABLE: !Sub 'MediSlot-${Environment}-NotificationLog'
+          FAULT_INJECTION: !Ref FaultInjection
+  # Seat sweeper: gives back the seat of any cancellation whose in-request release did not finish.
+  BookingSeatSweeperSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'medislot-${Environment}-booking-seat-sweeper'
+      Description: Free seats of cancelled appointments that were not released (idempotent).
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - Id: BookingSeatSweeper
+          Arn: !GetAtt BookingFunction.Arn
+          Input: '{"action":"release-pending"}'
+  BookingSeatSweeperPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BookingFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BookingSeatSweeperSchedule.Arn
+  BookingInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BookingFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
+  PatientAppointmentsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientResource, PathPart: 'appointments'}
+  PatientAppointmentItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientAppointmentsResource, PathPart: '{appointmentId}'}
+  PatientAppointmentQuoteResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientAppointmentItemResource, PathPart: 'refund-quote'}
+  PatientAppointmentCancelResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientAppointmentItemResource, PathPart: 'cancel'}
+  PatientRefundsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientResource, PathPart: 'refunds'}
+  DoctorAppointmentsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorMeResource, PathPart: 'appointments'}
+  DoctorSlotCancellationsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorMeResource, PathPart: 'slot-cancellations'}
+  DoctorDayCancellationsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorMeResource, PathPart: 'day-cancellations'}
+  DoctorAppointmentItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorAppointmentsResource, PathPart: '{appointmentId}'}
+  PatientAppointmentRescheduleResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientAppointmentItemResource, PathPart: reschedule}
+  PatientReschedulesResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientResource, PathPart: reschedules}
+  PatientRescheduleItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientReschedulesResource, PathPart: '{requestId}'}
+  PatientWaitlistsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientResource, PathPart: waitlists}
+  PatientWaitlistItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientWaitlistsResource, PathPart: '{waitlistId}'}
+  PatientOffersResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientResource, PathPart: offers}
+  PatientOfferItemResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientOffersResource, PathPart: '{offerId}'}
+  PatientOfferAcceptResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientOfferItemResource, PathPart: accept}
+  PatientOfferDeclineResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref PatientOfferItemResource, PathPart: decline}
+  DoctorAppointmentStatusResource:
+    Type: AWS::ApiGateway::Resource
+    Properties: {RestApiId: !Ref RestApi, ParentId: !Ref DoctorAppointmentItemResource, PathPart: 'status'}
+  BookingAppointmentsPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientAppointmentsResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingAppointmentsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientAppointmentsResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingAppointmentItemGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientAppointmentItemResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingRefundQuoteGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientAppointmentQuoteResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingCancelPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientAppointmentCancelResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingRefundsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientRefundsResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingDoctorAppointmentsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DoctorAppointmentsResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingSlotCancellationsPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DoctorSlotCancellationsResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingDayCancellationsPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DoctorDayCancellationsResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingAppointmentStatusPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref DoctorAppointmentStatusResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingReschedulePostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientAppointmentRescheduleResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingRescheduleStatusGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientRescheduleItemResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingWaitlistsGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientWaitlistsResource
+      HttpMethod: GET
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingWaitlistsPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientWaitlistsResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingWaitlistDeleteMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientWaitlistItemResource
+      HttpMethod: DELETE
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingOfferAcceptPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientOfferAcceptResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  BookingOfferDeclinePostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref PatientOfferDeclineResource
+      HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref ApiAuthorizer
+      Integration: {Type: AWS_PROXY, IntegrationHttpMethod: POST, Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BookingFunction.Arn}/invocations'}
+  # (The BookingRetriesExhausted alarm moved to observability-stack.yaml with the other Milestone 7 alarms.)
+  BookingDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'MediSlot-${Environment}-Booking'
+      DashboardBody: !Sub |
+        {"widgets":[
+         {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"BookingConflictRetries (Sum = retries, SampleCount = booking attempts)","region":"${AWS::Region}","stat":"Sum","period":60,"view":"timeSeries",
+          "metrics":[["MediSlot/Booking","BookingConflictRetries","Environment","${Environment}",{"label":"conflict retries"}],["...",{"stat":"SampleCount","label":"booking attempts"}],["MediSlot/Booking","BookingRetriesExhausted","Environment","${Environment}",{"label":"gave up (503)"}]]}},
+         {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Booking outcomes","region":"${AWS::Region}","stat":"Sum","period":60,"view":"timeSeries",
+          "metrics":[["MediSlot/Booking","BookingsConfirmed","Environment","${Environment}",{"label":"booked (201)"}],["MediSlot/Booking","IdempotentReplays","Environment","${Environment}",{"label":"idempotent replays"}],[{"expression":"SEARCH('{MediSlot/Booking,Environment,Reason} MetricName=\"BookingsRejected\" Environment=\"${Environment}\"', 'Sum', 60)","id":"rej","label":"rejected"}]]}},
+         {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"CancellationsByTier","region":"${AWS::Region}","stat":"Sum","period":300,"view":"bar",
+          "metrics":[[{"expression":"SEARCH('{MediSlot/Booking,Environment,Tier} MetricName=\"CancellationsByTier\" Environment=\"${Environment}\"', 'Sum', 300)","id":"tiers"}]]}},
+         {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Refunded amount (INR) by tier, and event publish failures","region":"${AWS::Region}","stat":"Sum","period":300,"view":"timeSeries",
+          "metrics":[[{"expression":"SEARCH('{MediSlot/Booking,Environment,Tier} MetricName=\"RefundAmount\" Environment=\"${Environment}\"', 'Sum', 300)","id":"amt"}],["MediSlot/Booking","EventPublishFailures","Environment","${Environment}"]]}},
+         {"type":"log","x":0,"y":12,"width":24,"height":6,"properties":{"title":"Booking events on the bus (latest)","region":"${AWS::Region}","view":"table",
+          "query":"SOURCE '/aws/events/medislot-${Environment}-booking' | fields @timestamp, `detail-type`, detail.appointmentId, detail.slotId, detail.refund.tier, detail.refund.refundAmount | sort @timestamp desc | limit 50"}}
+        ]}
   DoctorInvokePermission:
     Type: AWS::Lambda::Permission
     Properties:
       FunctionName: !Ref DoctorFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
+  PatientInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PatientFunction
       Action: lambda:InvokeFunction
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
@@ -502,24 +1020,60 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*'
-  ApiDeploymentSlotBlocks:
+  # A NEW logical id per change makes CloudFormation create a fresh deployment that includes the new routes
+  # (Milestone 5 booking engine + shared doctor/patient slots endpoint, /doctor/me/schedule removed;
+  #  then doctor appointment status + day cancellations for blackouts).
+  ApiDeploymentMilestone6:
     Type: AWS::ApiGateway::Deployment
-    DependsOn: [DoctorSlotBlocksPostMethod, HospitalsGetMethod, RegisterPatientMethod, RegisterDoctorMethod, LoginMethod, RefreshMethod, LogoutMethod, PatientMeMethod, DoctorMeMethod, DoctorMePutMethod, DoctorPhotoPostMethod, DoctorAvailabilityGetMethod, DoctorAvailabilityPutMethod, DoctorScheduleGetMethod, DoctorTypesGetMethod, DoctorTypesPostMethod, DoctorTypeItemPutMethod, DoctorTypeItemDeleteMethod, DoctorBlackoutsGetMethod, DoctorBlackoutsPostMethod, DoctorBlackoutItemDeleteMethod]
+    DependsOn: [BookingReschedulePostMethod, BookingRescheduleStatusGetMethod, BookingWaitlistsGetMethod, BookingWaitlistsPostMethod, BookingWaitlistDeleteMethod, BookingOfferAcceptPostMethod, BookingOfferDeclinePostMethod, BookingAppointmentsPostMethod, BookingAppointmentsGetMethod, BookingAppointmentItemGetMethod, BookingRefundQuoteGetMethod, BookingCancelPostMethod, BookingRefundsGetMethod, BookingDoctorAppointmentsGetMethod, BookingSlotCancellationsPostMethod, BookingDayCancellationsPostMethod, BookingAppointmentStatusPostMethod, PatientMePostMethod, PatientMePutMethod, PatientMeDeleteMethod, PatientProfileItemGetMethod, DirectorySearchGetMethod, DirectoryFiltersGetMethod, DirectoryDoctorGetMethod, DirectoryDoctorSlotsGetMethod, DoctorSlotBlocksPostMethod, HospitalsGetMethod, RegisterPatientMethod, RegisterDoctorMethod, LoginMethod, RefreshMethod, LogoutMethod, PatientMeMethod, DoctorMeMethod, DoctorMePutMethod, DoctorPhotoPostMethod, DoctorAvailabilityGetMethod, DoctorAvailabilityPutMethod, DoctorTypesGetMethod, DoctorTypesPostMethod, DoctorTypeItemPutMethod, DoctorTypeItemDeleteMethod, DoctorBlackoutsGetMethod, DoctorBlackoutsPostMethod, DoctorBlackoutItemDeleteMethod]
     Properties:
       RestApiId: !Ref RestApi
-      Description: !Sub 'MediSlot ${Environment} authentication, doctor profile and photo API deployment'
+      Description: !Sub 'MediSlot ${Environment} API deployment - Milestone 6 reschedule, waitlists, hold offers'
+  # One JSON line per API call (success or failure), with total latency, Lambda latency and authorizer latency.
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/medislot-${Environment}-access'
+      RetentionInDays: 30
   ApiStage:
     Type: AWS::ApiGateway::Stage
     Properties:
       RestApiId: !Ref RestApi
-      DeploymentId: !Ref ApiDeploymentSlotBlocks
+      DeploymentId: !Ref ApiDeploymentMilestone6
       StageName: !Ref Environment
+      TracingEnabled: true
+      AccessLogSetting:
+        DestinationArn: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ApiAccessLogGroup}'
+        Format: '{"requestId":"$context.requestId","time":"$context.requestTime","ip":"$context.identity.sourceIp","method":"$context.httpMethod","resource":"$context.resourcePath","path":"$context.path","status":"$context.status","latencyMs":"$context.responseLatency","lambdaLatencyMs":"$context.integration.latency","lambdaStatus":"$context.integration.status","authorizerStatus":"$context.authorizer.status","authorizerLatencyMs":"$context.authorizer.latency","userId":"$context.authorizer.userId","error":"$context.error.message"}'
       MethodSettings:
         - ResourcePath: '/*'
           HttpMethod: '*'
           MetricsEnabled: true
           LoggingLevel: INFO
           DataTraceEnabled: false
+        # Public, unauthenticated discovery endpoints get their own tighter limits against scraping.
+        - ResourcePath: '/~1doctors'
+          HttpMethod: GET
+          MetricsEnabled: true
+          LoggingLevel: INFO
+          DataTraceEnabled: false
+          ThrottlingRateLimit: 25
+          ThrottlingBurstLimit: 50
+        # Booking: high enough for the 20+ parallel checkpoint test, low enough to blunt a runaway client.
+        - ResourcePath: '/~1patient~1appointments'
+          HttpMethod: POST
+          MetricsEnabled: true
+          LoggingLevel: INFO
+          DataTraceEnabled: false
+          ThrottlingRateLimit: 100
+          ThrottlingBurstLimit: 200
+        - ResourcePath: '/~1doctors~1{doctorId}~1slots'
+          HttpMethod: GET
+          MetricsEnabled: true
+          LoggingLevel: INFO
+          DataTraceEnabled: false
+          ThrottlingRateLimit: 25
+          ThrottlingBurstLimit: 50
 Outputs:
   ApiUrl:
     Description: Base URL for the deployed REST API.
@@ -534,3 +1088,20 @@ Outputs:
   AuthorizationFunctionName: {Value: !Ref AuthorizationFunction}
   DoctorFunctionName: {Value: !Ref DoctorFunction}
   MaterializerFunctionName: {Value: !Ref MaterializerFunction}
+  PatientFunctionName: {Value: !Ref PatientFunction}
+  BookingFunctionName: {Value: !Ref BookingFunction}
+  BookingFunctionArn:
+    Value: !GetAtt BookingFunction.Arn
+    Export: {Name: !Sub 'MediSlot-${Environment}-BookingFunctionArn'}
+  RestApiId:
+    Value: !Ref RestApi
+    Export: {Name: !Sub 'MediSlot-${Environment}-RestApiId'}
+  BookingUrl:
+    Description: POST here with an Idempotency-Key header to book a slot.
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/patient/appointments'
+  BookingDashboardUrl:
+    Description: CloudWatch dashboard with BookingConflictRetries, outcomes and CancellationsByTier.
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=MediSlot-${Environment}-Booking'
+  DoctorSearchUrl:
+    Description: Public doctor search (filters name, hospitalId, hospital, specialization, city; keyset pagination).
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/doctors'

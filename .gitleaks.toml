@@ -1,0 +1,10 @@
+# Gitleaks config: keep every default rule, skip only known false positives.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known false positives: Postman workspace IDs and fake tokens in unit tests (not credentials)"
+paths = [
+  '''^\.postman/resources\.yaml$''',
+  '''^tests/test_m6_portal\.py$''',
+]

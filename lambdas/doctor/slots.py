@@ -13,52 +13,46 @@ Rules
     the blackout re-opens them.
   * A single slot can also be closed by hand: its DynamoDB item carries manual_block=True and stays CLOSED
     (booking untouched) until the doctor re-opens it.
-  * Capacity is 1 for every type except HEALTH_CAMP (one patient at a time).
+  * Seats per slot come from the doctor's consultation type, kept inside the
+    min/max capacity of its row in the `consultations` table (1 for normal
+    consultations, 2-10 for a health camp).
   * Slots that already have bookings/holds are never deleted or overwritten;
     on a blackout day they are only switched to CLOSED (the booking stays).
   * Re-running is safe (idempotent): it only adds what is missing, removes
     unbooked slots that no longer belong, and refreshes unbooked slots whose
     end time, capacity or status changed.
+  * Milestone 5: every write here is CONDITIONAL and bumps the slot's `version`, exactly like the booking
+    engine's optimistic concurrency. A slot that a patient books while this sync runs is therefore never
+    overwritten or deleted: the conditional write fails, the slot is left alone and counted as keptBooked.
 """
 import os
 from datetime import datetime, timedelta, timezone, time as dtime
 from zoneinfo import ZoneInfo
 
 import boto3
-from boto3.dynamodb.conditions import Key
+
+from botocore.exceptions import ClientError
+
+from common import query_slots, slot_key_for
 
 WINDOW_DAYS = 30
 DEFAULT_TZ = 'Asia/Kolkata'
 OPEN, CLOSED, FULL = 'OPEN', 'CLOSED', 'FULL'
-CAMP_MIN_CAPACITY, CAMP_MAX_CAPACITY = 2, 10
+_table = None
 
 
-def query_schedule_window(table, doctor_id, first_day, days=WINDOW_DAYS):
-    """Read every slot for a doctor across a bounded date window, including pagination."""
-    if not 1 <= int(days) <= WINDOW_DAYS:
-        raise ValueError('days must be between 1 and 30')
-    items = []
-    for offset in range(int(days)):
-        day = (first_day + timedelta(days=offset)).isoformat()
-        query = {
-            'IndexName': 'GSI_DoctorDate',
-            'KeyConditionExpression': Key('doctor_date').eq(f'{doctor_id}#{day}'),
-        }
-        while True:
-            result = table.query(**query)
-            items.extend(result.get('Items', []))
-            last_key = result.get('LastEvaluatedKey')
-            if not last_key:
-                break
-            query['ExclusiveStartKey'] = last_key
-    return sorted(items, key=lambda item: (item.get('local_date', ''), item.get('start_at', '')))
+def slots_table():
+    """DynamoDB Slots table, created once per warm Lambda."""
+    global _table
+    if _table is None:
+        _table = boto3.resource('dynamodb').Table(os.environ['SLOTS_TABLE'])
+    return _table
 
 
-def effective_capacity(type_name, stored):
-    """1 for every normal consultation; a health camp keeps its configured group size."""
-    if type_name != 'HEALTH_CAMP':
-        return 1
-    return max(CAMP_MIN_CAPACITY, min(CAMP_MAX_CAPACITY, int(stored)))
+def effective_capacity(row):
+    """The doctor's seats per slot, kept within the consultation's min/max (consultations table)."""
+    low, high = int(row.get('min_capacity') or 1), int(row.get('max_capacity') or 1)
+    return max(low, min(high, int(row.get('capacity') or 1)))
 
 
 def as_time(value):
@@ -95,9 +89,8 @@ def generate_slots(doctor_id, consultation_type_id, day, timezone_name, start, e
             start_str = start_utc.isoformat().replace('+00:00', 'Z')
             end_str = end_utc.isoformat().replace('+00:00', 'Z')
             yield {
-                'slot_id': f'{doctor_id}#{consultation_type_id}#{start_str}',
-                'doctor_date': f'{doctor_id}#{day.isoformat()}',
-                'doctor_id': str(doctor_id),
+                'doctor_id': str(doctor_id),                      # partition key
+                'slot_id': f'{doctor_id}#{consultation_type_id}#{start_str}',   # sort key
                 'consultation_type_id': str(consultation_type_id),
                 'start_at': start_str, 'end_at': end_str,
                 'timezone': timezone_name, 'local_date': day.isoformat(),
@@ -119,10 +112,12 @@ def doctor_timezone(cur, doctor_id):
 
 def desired_slots(cur, doctor_id, first_day, days, tz_name):
     """{iso_day: {slot_id: item}} for every day of the window."""
-    cur.execute("""SELECT a.day_of_week, a.start_time, a.end_time, t.consultation_type_id, t.name AS type_name, t.duration_min, t.capacity
+    cur.execute("""SELECT a.day_of_week, a.start_time, a.end_time, t.consultation_type_id, t.capacity,
+                          c.code AS type_name, c.duration_min, c.min_capacity, c.max_capacity
                    FROM availability_patterns a
-                   JOIN consultation_types t ON t.consultation_type_id=a.consultation_type_id
-                   WHERE a.doctor_id=%s AND t.is_active=1""", (doctor_id,))
+                   JOIN consultation_types t ON t.consultation_type_id = a.consultation_type_id
+                   JOIN consultations c ON c.consultation_id = t.consultation_id
+                   WHERE a.doctor_id = %s AND t.is_active = 1""", (doctor_id,))
     patterns = cur.fetchall()
     cur.execute('SELECT blackout_date FROM blackout_dates WHERE doctor_id=%s', (doctor_id,))
     blocked = {str(r['blackout_date']) for r in cur.fetchall()}
@@ -135,7 +130,7 @@ def desired_slots(cur, doctor_id, first_day, days, tz_name):
         for p in patterns:
             if int(p['day_of_week']) != day.weekday():
                 continue
-            capacity = effective_capacity(p.get('type_name'), p['capacity'])
+            capacity = effective_capacity(p)
             for item in generate_slots(doctor_id, p['consultation_type_id'], day, tz_name,
                                        as_time(p['start_time']), as_time(p['end_time']),
                                        int(p['duration_min']), capacity, status):
@@ -145,14 +140,8 @@ def desired_slots(cur, doctor_id, first_day, days, tz_name):
 
 
 def _existing(table, doctor_id, day_iso):
-    items, kwargs = [], dict(IndexName='GSI_DoctorDate',
-                             KeyConditionExpression=Key('doctor_date').eq(f'{doctor_id}#{day_iso}'))
-    while True:
-        page = table.query(**kwargs)
-        items.extend(page.get('Items', []))
-        if not page.get('LastEvaluatedKey'):
-            return items
-        kwargs['ExclusiveStartKey'] = page['LastEvaluatedKey']
+    """Slots already stored for one doctor on one local date (shared query, see common.query_slots)."""
+    return query_slots(table, doctor_id, day_iso)
 
 
 def _in_use(item):
@@ -197,7 +186,7 @@ def find_booking_conflicts(cur, doctor_id, patterns, days=WINDOW_DAYS, table=Non
     `patterns` is the weekly list about to be saved: dicts with day_of_week, start_time, end_time
     (time or 'HH:MM'), consultation_type_id and duration_min.
     """
-    table = table or boto3.resource('dynamodb').Table(os.environ['SLOTS_TABLE'])
+    table = table or slots_table()
     tz_name = doctor_timezone(cur, doctor_id)
     tz = ZoneInfo(tz_name)
     first_day = today or datetime.now(tz).date()
@@ -228,52 +217,110 @@ def _open_status(item):
     return FULL if taken >= int(item.get('capacity', 1) or 1) else OPEN
 
 
+def _conditional(write):
+    """Run one conditional DynamoDB write. False when the condition failed (someone changed the slot first)."""
+    try:
+        write()
+        return True
+    except ClientError as exc:
+        if exc.response.get('Error', {}).get('Code') != 'ConditionalCheckFailedException':
+            raise
+        return False
+
+
+def _version_guard(old):
+    """Condition + values that only match the exact item we read (same version, still no booking refs)."""
+    if 'version' in old:
+        return ('version = :seen AND attribute_not_exists(booking_refs)', {':seen': int(old['version'])})
+    return ('attribute_not_exists(version) AND attribute_not_exists(booking_refs)', {})
+
+
+def _put_if_unchanged(table, item, old):
+    condition, values = _version_guard(old)
+    kwargs = {'Item': item, 'ConditionExpression': condition}
+    if values:
+        kwargs['ExpressionAttributeValues'] = values
+    return _conditional(lambda: table.put_item(**kwargs))
+
+
+def _delete_if_unchanged(table, old):
+    condition, values = _version_guard(old)
+    kwargs = {'Key': slot_key_for(old['slot_id']), 'ConditionExpression': condition}
+    if values:
+        kwargs['ExpressionAttributeValues'] = values
+    return _conditional(lambda: table.delete_item(**kwargs))
+
+
+def _set_status(table, old, closing):
+    """Change only the status of a booked/held slot, re-reading if a booking raced us (max 3 tries)."""
+    item = old
+    for _ in range(3):
+        new_status = CLOSED if closing else _open_status(item)
+        if item.get('status') == new_status:
+            return None
+        guard = 'version = :seen' if 'version' in item else 'attribute_not_exists(version)'
+        values = {':s': new_status, ':one': 1, ':zero': 0}
+        if 'version' in item:
+            values[':seen'] = int(item['version'])
+        if _conditional(lambda: table.update_item(
+                Key=slot_key_for(item['slot_id']), ConditionExpression=guard,
+                UpdateExpression='SET #s = :s, version = if_not_exists(version, :zero) + :one',
+                ExpressionAttributeNames={'#s': 'status'}, ExpressionAttributeValues=values)):
+            return new_status
+        item = table.get_item(Key=slot_key_for(item['slot_id']), ConsistentRead=True).get('Item')
+        if not item:
+            return None
+    return None
+
+
 def resync_slots(cur, doctor_id, days=WINDOW_DAYS, table=None, today=None):
     """Bring DynamoDB in line with MySQL. Returns counts of what changed."""
-    table = table or boto3.resource('dynamodb').Table(os.environ['SLOTS_TABLE'])
+    table = table or slots_table()
     tz_name = doctor_timezone(cur, doctor_id)
     first_day = today or datetime.now(ZoneInfo(tz_name)).date()
     plan = desired_slots(cur, doctor_id, first_day, days, tz_name)
 
     created = updated = removed = kept_booked = closed = reopened = skipped = 0
     status_only = []                       # booked/held slots: change status, never replace the item
-    with table.batch_writer() as batch:
-        for day_iso, wanted in plan.items():
-            current = {i['slot_id']: i for i in _existing(table, doctor_id, day_iso)}
-            wanted, dropped = _dedupe(wanted, current)
-            skipped += dropped
-            for slot_id, item in current.items():
-                if slot_id not in wanted:
-                    if _in_use(item):
-                        kept_booked += 1          # never cancel a patient's booking
-                    else:
-                        batch.delete_item(Key={'slot_id': slot_id})
-                        removed += 1
-            for slot_id, item in wanted.items():
-                old = current.get(slot_id)
-                if old is not None and old.get('manual_block'):
-                    item['status'], item['manual_block'] = CLOSED, True      # doctor closed this one slot by hand
-                if old is None:
-                    batch.put_item(Item=item)
+    for day_iso, wanted in plan.items():
+        current = {i['slot_id']: i for i in _existing(table, doctor_id, day_iso)}
+        wanted, dropped = _dedupe(wanted, current)
+        skipped += dropped
+        for slot_id, item in current.items():
+            if slot_id not in wanted:
+                if _in_use(item) or not _delete_if_unchanged(table, item):
+                    kept_booked += 1          # never cancel a patient's booking (also one made a moment ago)
+                else:
+                    removed += 1
+        for slot_id, item in wanted.items():
+            old = current.get(slot_id)
+            if old is not None and old.get('manual_block'):
+                item['status'], item['manual_block'] = CLOSED, True      # doctor closed this one slot by hand
+                for extra in ('cancelled_by_doctor', 'cancelled_at'):
+                    if extra in old:
+                        item[extra] = old[extra]
+            if old is None:
+                if _conditional(lambda: table.put_item(Item=item, ConditionExpression='attribute_not_exists(slot_id)')):
                     created += 1
                     closed += item['status'] == CLOSED
+                continue
+            if _in_use(old):
+                # keep the booking; only the status can change (CLOSED on a blackout, back to OPEN/FULL after)
+                status_only.append((old, item['status'] == CLOSED))
+                continue
+            if (old.get('end_at') != item['end_at'] or int(old.get('capacity', 0)) != item['capacity']
+                    or old.get('status') != item['status']):
+                item['version'] = int(old.get('version', 0) or 0) + 1
+                if not _put_if_unchanged(table, item, old):
+                    kept_booked += 1          # booked between our read and this write: leave it alone
                     continue
-                if _in_use(old):
-                    # keep the booking; only the status can change (CLOSED on a blackout, back to OPEN/FULL after)
-                    new_status = CLOSED if item['status'] == CLOSED else _open_status(old)
-                    if old.get('status') != new_status:
-                        status_only.append((slot_id, new_status))
-                        closed += new_status == CLOSED
-                        reopened += new_status != CLOSED
-                    continue
-                if (old.get('end_at') != item['end_at'] or int(old.get('capacity', 0)) != item['capacity']
-                        or old.get('status') != item['status']):
-                    batch.put_item(Item=item)
-                    updated += 1
-                    closed += item['status'] == CLOSED and old.get('status') != CLOSED
-                    reopened += item['status'] != CLOSED and old.get('status') == CLOSED
-    for slot_id, new_status in status_only:
-        table.update_item(Key={'slot_id': slot_id}, UpdateExpression='SET #s = :s',
-                          ExpressionAttributeNames={'#s': 'status'}, ExpressionAttributeValues={':s': new_status})
+                updated += 1
+                closed += item['status'] == CLOSED and old.get('status') != CLOSED
+                reopened += item['status'] != CLOSED and old.get('status') == CLOSED
+    for old, closing in status_only:
+        new_status = _set_status(table, old, closing)
+        if new_status is not None:
+            closed += new_status == CLOSED
+            reopened += new_status != CLOSED
     return {'created': created, 'updated': updated, 'removed': removed, 'closed': closed, 'reopened': reopened,
             'keptBooked': kept_booked, 'skippedOverlap': skipped, 'days': days, 'startDate': first_day.isoformat()}
